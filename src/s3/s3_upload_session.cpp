@@ -355,7 +355,7 @@ string S3UploadSession::InitializeMultipartUpload() {
 	                                             result, nullptr, 0, S3RequestQuery({{"uploads", ""}}));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
-	if (response->HasRequestError()) {
+	if (response->HasTransportError()) {
 		throw S3AmbiguousUploadException(StringUtil::Format(
 		    "S3 multipart upload initialization for \"%s\" has an unknown outcome because the response was not "
 		    "received; the request was not retried and cannot be aborted without an upload ID",
@@ -459,9 +459,9 @@ void S3UploadSession::ThrowIfFailed() DUCKDB_EXCLUDES(state_lock) {
 S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, const_data_ptr_t data, idx_t size,
                                                   const S3RequestQuery &query) {
 	auto result = s3fs.get().PutRequest(*request_session, operation, path, data, size, query);
-	if (result.response->HasRequestError()) {
+	if (result.response->HasTransportError()) {
 		throw IOException("S3 upload request for \"%s\" could not be completed: %s", result.context.display_url,
-		                  result.response->GetRequestError());
+		                  result.response->GetTransportError().message);
 	}
 	return result;
 }
@@ -535,7 +535,7 @@ void S3UploadSession::CompleteMultipartUpload() {
 	                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query);
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
-	if (response->HasRequestError()) {
+	if (response->HasTransportError()) {
 		throw S3AmbiguousUploadException(
 		    StringUtil::Format("S3 multipart upload completion for \"%s\" has an unknown outcome because the "
 		                       "response was not received; "

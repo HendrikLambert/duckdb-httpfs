@@ -390,10 +390,10 @@ bool HTTPFileHandle::GetNetworkThroughputEstimate(NetworkThroughputEstimate &res
 }
 
 static bool RespondedWithRangeRequestNotSupported(const HTTPResponse &res) {
-	if (!res.HasRequestError()) {
+	if (!res.HasTransportError()) {
 		return false;
 	}
-	ErrorData error(res.GetRequestError());
+	ErrorData error(res.GetTransportError().message);
 	return error.Type() == RangeRequestNotSupportedException::TYPE &&
 	       error.RawMessage() == RangeRequestNotSupportedException::MESSAGE;
 }
@@ -408,12 +408,12 @@ bool HTTPFileSystem::TryRangeRequest(FileHandle &handle, const string &url, cons
 	if (res) {
 		ThrowIfReadConditionFailed(hfh, read_config, *res);
 		// Request failed and we have a request error
-		if (res->HasRequestError()) {
+		if (res->HasTransportError()) {
 			// Special case: we can do a retry with a full file download
 			if (RespondedWithRangeRequestNotSupported(*res) && read_config.auto_fallback_to_full_download) {
 				return false;
 			}
-			ErrorData error(res->GetRequestError());
+			ErrorData error(res->GetTransportError().message);
 			error.Throw();
 		}
 
@@ -693,8 +693,8 @@ unique_ptr<CachedFileHandle> HTTPFileSystem::FullDownload(HTTPFileHandle &hfh, c
 		const auto request_time = Timestamp::GetCurrentTimestamp();
 		auto full_download_result = GetRequest(hfh, hfh.path, {}, read_config, *download);
 		ThrowIfReadConditionFailed(hfh, read_config, *full_download_result);
-		if (full_download_result->HasRequestError()) {
-			ErrorData(full_download_result->GetRequestError()).Throw();
+		if (full_download_result->HasTransportError()) {
+			ErrorData(full_download_result->GetTransportError().message).Throw();
 		}
 		if (!hfh.initialized && hfh.flags.ReturnNullIfNotExists() &&
 		    full_download_result->status == HTTPStatusCode::NotFound_404) {
@@ -1049,10 +1049,10 @@ unique_ptr<HTTPResponse> HTTPFileHandle::RetryFileInfoWithRange(HTTPFileSystem &
 		force_full_download = true;
 		return response;
 	}
-	if (response->HasRequestError()) {
+	if (response->HasTransportError()) {
 		// The range handler turns error statuses into exceptions, which the request reports as a request error with
 		// no status - recover the original error (and its status) instead of reporting HTTP 0
-		ErrorData error(response->GetRequestError());
+		ErrorData error(response->GetTransportError().message);
 		auto status_entry = error.ExtraInfo().find("status_code");
 		if (flags.ReturnNullIfNotExists() && status_entry != error.ExtraInfo().end() && status_entry->second == "404") {
 			file_not_found = true;

@@ -55,12 +55,12 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	failed_request.try_request = true;
 	auto failed_response = session.Request(failed_request);
 	REQUIRE(failed_response);
-	REQUIRE(failed_response->HasRequestError());
+	REQUIRE(failed_response->HasTransportError());
 
 	HeadRequestInfo completed_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	auto completed_error_response = session.Request(completed_error_request);
 	REQUIRE(completed_error_response);
-	REQUIRE_FALSE(completed_error_response->HasRequestError());
+	REQUIRE_FALSE(completed_error_response->HasTransportError());
 	REQUIRE(completed_error_response->status == HTTPStatusCode::NotFound_404);
 
 	auto hits = con.Query("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%connection_cache_hit%'");
@@ -71,7 +71,7 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	HeadRequestInfo reused_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	auto reused_error_response = session.Request(reused_error_request);
 	REQUIRE(reused_error_response);
-	REQUIRE_FALSE(reused_error_response->HasRequestError());
+	REQUIRE_FALSE(reused_error_response->HasTransportError());
 	REQUIRE(reused_error_response->status == HTTPStatusCode::NotFound_404);
 
 	hits = con.Query("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%connection_cache_hit%'");

@@ -122,7 +122,7 @@ static void SetRangeRequestNotSupported(HTTPResponse &response) {
 	try {
 		RangeRequestNotSupportedException::Throw();
 	} catch (HTTPException &ex) {
-		response.request_error = ex.what();
+		response.SetTransportError({HTTPTransportErrorType::UNKNOWN, ex.what()});
 		response.success = false;
 	}
 }
@@ -211,7 +211,7 @@ private:
 	}
 
 	void ValidateReadLength(const unique_ptr<HTTPResponse> &response) const {
-		if (!response || response->HasRequestError() || !response->Success() || !buffer_out ||
+		if (!response || response->HasTransportError() || !response->Success() || !buffer_out ||
 		    out_offset == buffer_out_len) {
 			return;
 		}

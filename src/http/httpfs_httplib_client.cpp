@@ -282,7 +282,8 @@ private:
 			return TransformResponse(response);
 		} else {
 			auto result = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			result->request_error = HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno);
+			result->SetTransportError(
+			    {HTTPTransportErrorType::UNKNOWN, HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno)});
 			return result;
 		}
 	}

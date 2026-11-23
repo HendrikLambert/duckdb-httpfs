@@ -764,8 +764,9 @@ private:
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
+			response->SetTransportError(
+			    {HTTPTransportErrorType::UNKNOWN,
+			     HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))});
 			return response;
 		}
 		if (include_body) {

@@ -659,7 +659,7 @@ bool S3RequestUtil::IsRequestTimeout(const HTTPResponse &response) {
 }
 
 bool S3RequestUtil::IsRetryableReceivedResponse(const HTTPResponse &response) {
-	if (response.HasRequestError()) {
+	if (response.HasTransportError()) {
 		return false;
 	}
 	auto status = static_cast<int>(response.status);
@@ -692,7 +692,7 @@ static bool IsS3RequestTimeoutError(const ErrorData &error) {
 }
 
 static bool ShouldRetryReceivedResponse(const S3RequestData &request_data, const HTTPResponse &response) {
-	if (response.HasRequestError()) {
+	if (response.HasTransportError()) {
 		return false;
 	}
 	auto &operation_info = S3RequestUtil::GetOperationInfo(request_data.operation);
@@ -718,7 +718,7 @@ static bool HasThrottlingErrorCode(const HTTPResponse &response) {
 // document: a bare 503, another error code or a body that is not an S3 error document does not show that the request
 // was refused, so it gets the single attempt it always had.
 static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const HTTPResponse &response) {
-	if (response.HasRequestError()) {
+	if (response.HasTransportError()) {
 		return false;
 	}
 	auto &operation_info = S3RequestUtil::GetOperationInfo(request_data.operation);
@@ -754,7 +754,7 @@ S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequ
 			auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
 			try {
 				auto response = request(request_data);
-				auto received_response = response && !response->HasRequestError();
+				auto received_response = response && !response->HasTransportError();
 				if (received_response && !retried_auth_refresh && IsAuthRefreshStatus(*response) &&
 				    refresh_auth_params(request_data)) {
 					retried_auth_refresh = true;

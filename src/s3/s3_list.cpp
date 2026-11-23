@@ -460,11 +460,11 @@ bool S3FileSystem::ListFilesExtended(const string &directory, const std::functio
 struct S3ListRequest {
 	static S3ListObjectsV2Result Finish(const S3RequestContext &request_context, unique_ptr<HTTPResponse> response,
 	                                    optional<S3ListObjectsV2Result> result) {
-		if (response->HasRequestError() || response->status != HTTPStatusCode::OK_200) {
+		if (response->HasTransportError() || response->status != HTTPStatusCode::OK_200) {
 			auto display_url = request_context.display_url;
 			StringUtil::RTrim(display_url, "/");
-			if (response->HasRequestError()) {
-				throw IOException("%s error for HTTP GET to '%s'", response->GetRequestError(), display_url);
+			if (response->HasTransportError()) {
+				throw IOException("%s error for HTTP GET to '%s'", response->GetTransportError().message, display_url);
 			}
 			throw S3RequestUtil::GetRequestError(request_context, *response);
 		}
@@ -521,7 +521,7 @@ S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, 
 	    },
 	    [&](const S3RequestData &, const HTTPResponse &response) {
 		    parsed_result.reset();
-		    if (response.HasRequestError() || response.status != HTTPStatusCode::OK_200) {
+		    if (response.HasTransportError() || response.status != HTTPStatusCode::OK_200) {
 			    return S3ReceivedResponseAction::ACCEPT;
 		    }
 		    S3ListObjectsV2Result attempt_result;
