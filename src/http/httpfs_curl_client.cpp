@@ -178,6 +178,9 @@ static HTTPTransportError GetTransportError(CURLcode result, int os_errno) {
 	case CURLE_COULDNT_RESOLVE_PROXY:
 	case CURLE_COULDNT_RESOLVE_HOST:
 	case CURLE_COULDNT_CONNECT:
+#if LIBCURL_VERSION_NUM >= 0x074900 // 7.73.0: CURLE_PROXY available
+	case CURLE_PROXY:
+#endif
 		error.type = HTTPTransportErrorType::CONNECT;
 		break;
 	case CURLE_SSL_CONNECT_ERROR:
