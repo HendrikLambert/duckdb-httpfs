@@ -169,6 +169,36 @@ CURLURLHandle::~CURLURLHandle() {
 	curl_url_cleanup(handle);
 }
 
+static HTTPTransportError GetTransportError(CURLcode result, int os_errno) {
+	HTTPTransportError error;
+	switch (result) {
+	case CURLE_OPERATION_TIMEDOUT:
+		error.type = HTTPTransportErrorType::TIMEOUT;
+		break;
+	case CURLE_COULDNT_RESOLVE_PROXY:
+	case CURLE_COULDNT_RESOLVE_HOST:
+	case CURLE_COULDNT_CONNECT:
+		error.type = HTTPTransportErrorType::CONNECT;
+		break;
+	case CURLE_SSL_CONNECT_ERROR:
+	case CURLE_PEER_FAILED_VERIFICATION:
+	case CURLE_SSL_CERTPROBLEM:
+	case CURLE_SSL_CIPHER:
+	case CURLE_SSL_CACERT_BADFILE:
+	case CURLE_SSL_CRL_BADFILE:
+	case CURLE_SSL_ISSUER_ERROR:
+	case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+	case CURLE_SSL_INVALIDCERTSTATUS:
+		error.type = HTTPTransportErrorType::TLS;
+		break;
+	default:
+		error.type = HTTPTransportErrorType::UNKNOWN;
+		break;
+	}
+	error.message = HTTPFSUtil::DescribeRequestError(curl_easy_strerror(result), os_errno);
+	return error;
+}
+
 struct RequestInfo {
 	string url = "";
 	string body = "";
@@ -764,9 +794,7 @@ private:
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->SetTransportError(
-			    {HTTPTransportErrorType::UNKNOWN,
-			     HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))});
+			response->SetTransportError(GetTransportError(res, static_cast<int>(os_errno)));
 			return response;
 		}
 		if (include_body) {
