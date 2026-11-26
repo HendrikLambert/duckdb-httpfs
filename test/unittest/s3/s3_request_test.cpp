@@ -61,24 +61,26 @@ static ParsedS3Url ParseTestS3Url(const string &url, const string &endpoint, con
 	return S3Url::Parse(url, auth_params);
 }
 
-static void RunFullGetErrorBodyScenario(const string &client_implementation) {
+static void RunGetErrorBodyScenario(const string &client_implementation, bool full_download) {
 	MockS3ServerConfig config;
 	config.object.bucket = S3TestHelper::BUCKET;
 	config.object.key = S3TestHelper::OBJECT_KEY;
 	config.auth.stale_key_id = S3TestHelper::STALE_KEY_ID;
-	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
 	MockS3Server server(std::move(config));
 
 	DuckDB db(nullptr);
 	Connection con(db);
 	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, client_implementation, false, false);
 
-	S3TestHelper::RequireQueryOk(con, "SET force_download=true");
+	S3TestHelper::RequireQueryOk(con, StringUtil::Format("SET force_download=%s", full_download ? "true" : "false"));
 	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	string error;
 	try {
 		auto &fs = FileSystem::GetFileSystem(*con.context);
-		fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ);
+		auto handle = fs.OpenFile(S3TestHelper::S3_PATH, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+		char data;
+		handle->Read(QueryContext(*con.context), &data, 1, 0);
 	} catch (std::exception &ex) {
 		error = ex.what();
 	}
@@ -88,7 +90,8 @@ static void RunFullGetErrorBodyScenario(const string &client_implementation) {
 
 	auto observations = server.Observations();
 	INFO(MockS3DescribeObservations(observations));
-	REQUIRE(MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403));
+	REQUIRE(
+	    MockS3HasObservation(observations, "GET", S3TestHelper::STALE_KEY_ID, 403, full_download ? "" : "bytes=0-0"));
 	REQUIRE_FALSE(S3TestHelper::HasRequestWithKey(observations, S3TestHelper::FRESH_KEY_ID));
 	S3TestHelper::AssertNoRefresh(test_id);
 }
@@ -2747,12 +2750,43 @@ TEST_CASE("S3 request queries share canonical and wire encoding", "[httpfs][s3][
 }
 
 TEST_CASE("HTTPFS preserves S3 error bodies for streamed GETs", "[httpfs][s3][errors]") {
-	SECTION("httplib") {
-		RunFullGetErrorBodyScenario("httplib");
+	const auto backend = GENERATE("curl", "httplib");
+	const bool full_download = GENERATE(false, true);
+	CAPTURE(backend, full_download);
+	RunGetErrorBodyScenario(backend, full_download);
+}
+
+TEST_CASE("S3 GET missing-file responses honor the open flags", "[httpfs][s3][errors]") {
+	const auto backend = GENERATE("curl", "httplib");
+	const bool full_download = GENERATE(false, true);
+	const bool return_null = GENERATE(false, true);
+	CAPTURE(backend, full_download, return_null);
+
+	MockS3ServerConfig config;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	config.auth.stale_status = 404;
+	config.auth.stale_error_code = "NoSuchKey";
+	if (!full_download) {
+		// A failed HEAD makes opening probe the file with a ranged GET.
+		config.failures.transient_head_failures = 1;
+		config.failures.failure_is_request_timeout = false;
 	}
-	SECTION("curl") {
-		RunFullGetErrorBodyScenario("curl");
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto test_id = S3TestHelper::ConfigureRefresh(db, con, server, backend, false, false);
+	S3TestHelper::RequireQueryOk(con, StringUtil::Format("SET force_download=%s", full_download ? "true" : "false"));
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+	if (return_null) {
+		REQUIRE_FALSE(fs.OpenFile(S3TestHelper::S3_PATH, flags | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS));
+	} else {
+		REQUIRE_THROWS_WITH(fs.OpenFile(S3TestHelper::S3_PATH, flags), Catch::Contains("NoSuchKey"));
 	}
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 404, full_download ? "" : "bytes=0-1") == 1);
+	S3TestHelper::AssertNoRefresh(test_id);
+	S3TestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
 TEST_CASE("HTTPFS streams full GETs without Content-Length", "[httpfs][s3][streaming]") {

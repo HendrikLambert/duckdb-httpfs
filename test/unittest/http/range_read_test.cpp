@@ -237,6 +237,63 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 
 } // namespace
 
+TEST_CASE("HTTP GET errors retain their response without processing object data", "[httpfs][errors][retry]") {
+	const auto backend = GENERATE("curl", "httplib");
+	const bool full_download = GENERATE(false, true);
+	const bool fallback = GENERATE(false, true);
+	const auto status = GENERATE(HTTPStatusCode::Forbidden_403, HTTPStatusCode::ServiceUnavailable_503);
+	const bool large_body = GENERATE(false, true);
+	CAPTURE(backend, full_download, fallback, status, large_body);
+
+	MockS3ServerConfig config;
+	config.auth.refresh_target = full_download ? MockS3RefreshTarget::FULL_GET : MockS3RefreshTarget::RANGE_GET;
+	config.auth.stale_authorization = "Bearer rejected";
+	config.auth.stale_status = static_cast<int32_t>(status);
+	if (large_body) {
+		config.auth.stale_error_code = string(HTTPFSParams::MAX_BUFFERED_ERROR_BODY, 'x');
+	}
+	config.auth.response_headers = {
+	    {"X-Request-Id", "first"}, {"X-Request-Id", "second"}, {"ETag", "\"not-the-object\""}};
+	auto expected_body =
+	    "<Error><Code>" + config.auth.stale_error_code + "</Code><Message>stale credentials</Message></Error>";
+	expected_body.resize(MinValue<idx_t>(expected_body.size(), HTTPFSParams::MAX_BUFFERED_ERROR_BODY));
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, backend);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto &hfh = handle->Cast<HTTPFileHandle>();
+	auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
+	auto read_config = hfh.GetReadConfig();
+	read_config.auto_fallback_to_full_download = fallback;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer rejected");
+	unique_ptr<HTTPResponse> response;
+	if (full_download) {
+		auto download = hfh.file_state->StartCachedFileDownload(*hfh.buffer_allocator);
+		REQUIRE(download);
+		REQUIRE_NOTHROW(response = httpfs.GetRequest(hfh, server.HTTPPath(), headers, read_config, *download));
+		download.reset();
+		REQUIRE_FALSE(hfh.file_state->TryGetCachedFileHandle());
+	} else {
+		string buffer(4, '?');
+		REQUIRE_NOTHROW(response = httpfs.GetRangeRequest(hfh, server.HTTPPath(), headers, read_config, 0,
+		                                                  data_ptr_cast(buffer.data()), buffer.size()));
+		CHECK(buffer == "????");
+	}
+	REQUIRE(response);
+	CHECK(response->status == status);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK_FALSE(response->Success());
+	CHECK(response->body == expected_body);
+	CHECK(response->headers.GetHeaderValues("X-Request-Id") == vector<string> {"first", "second"});
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", static_cast<int32_t>(status),
+	                                    full_download ? "" : "bytes=0-3") == 1);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 TEST_CASE("HTTP range reads reject truncated response bodies", "[httpfs][short-read]") {
 	SECTION("persistent transfer truncation exhausts retries") {
 		RunPersistentShortRead();
