@@ -7,6 +7,36 @@
 
 namespace duckdb {
 
+static HTTPRequestErrorType GetRequestErrorType(duckdb_httplib_openssl::Error error) {
+	switch (error) {
+	case duckdb_httplib_openssl::Error::ConnectionTimeout:
+	case duckdb_httplib_openssl::Error::Timeout:
+		return HTTPRequestErrorType::TIMEOUT;
+	case duckdb_httplib_openssl::Error::Connection:
+	case duckdb_httplib_openssl::Error::ProxyConnection:
+	case duckdb_httplib_openssl::Error::BindIPAddress:
+		return HTTPRequestErrorType::CONNECT;
+	case duckdb_httplib_openssl::Error::SSLConnection:
+	case duckdb_httplib_openssl::Error::SSLLoadingCerts:
+	case duckdb_httplib_openssl::Error::SSLServerVerification:
+	case duckdb_httplib_openssl::Error::SSLServerHostnameVerification:
+		return HTTPRequestErrorType::TLS;
+	case duckdb_httplib_openssl::Error::Read:
+	case duckdb_httplib_openssl::Error::Write:
+	case duckdb_httplib_openssl::Error::ConnectionClosed:
+		return HTTPRequestErrorType::TRANSPORT;
+	case duckdb_httplib_openssl::Error::Canceled:
+	case duckdb_httplib_openssl::Error::ExceedRedirectCount:
+	case duckdb_httplib_openssl::Error::InvalidHeaders:
+	case duckdb_httplib_openssl::Error::UnsupportedMultipartBoundaryChars:
+	case duckdb_httplib_openssl::Error::Compression:
+	case duckdb_httplib_openssl::Error::UnsupportedContentEncoding:
+		return HTTPRequestErrorType::PROCESSING;
+	default:
+		return HTTPRequestErrorType::UNKNOWN;
+	}
+}
+
 class HTTPFSClient : public HTTPClient {
 private:
 	class GetTransferState {
@@ -37,7 +67,12 @@ private:
 				client.state->RecordBytesReceived(chunk_size);
 			}
 			if (deferred_response) {
-				deferred_response->body.append(data, data_length);
+				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
+				// not apply to it
+				auto &body = deferred_response->body;
+				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
+					body.append(data, MinValue<idx_t>(chunk_size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
+				}
 				return true;
 			}
 			return !request.content_handler || request.content_handler(const_data_ptr_cast(data), chunk_size);
@@ -149,7 +184,7 @@ public:
 
 	static void AddUserAgentIfAvailable(HTTPFSParams &http_params, HTTPHeaders &header_map) {
 		if (!http_params.user_agent.empty()) {
-			header_map.Insert("User-Agent", http_params.user_agent);
+			header_map.InsertIfAbsent("User-Agent", http_params.user_agent);
 		}
 	}
 
@@ -279,7 +314,8 @@ private:
 			return TransformResponse(response);
 		} else {
 			auto result = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			result->request_error = HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno);
+			result->SetRequestError(
+			    {GetRequestErrorType(res.error()), HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno)});
 			return result;
 		}
 	}

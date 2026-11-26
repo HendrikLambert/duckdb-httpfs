@@ -39,7 +39,7 @@ static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, v
 	// so we push back a new header_collection and store headers from the redirect there.
 	if (header.rfind("HTTP/", 0) == 0) {
 		header_collection.emplace_back();
-		header_collection.back().Insert("__RESPONSE_STATUS__", header);
+		header_collection.back().InsertIfAbsent("__RESPONSE_STATUS__", header);
 	}
 
 	idx_t colon_pos = header.find(':');
@@ -167,6 +167,79 @@ CURLURLHandle::CURLURLHandle(const CURLURLHandle &other) : CURLURLHandle(curl_ur
 
 CURLURLHandle::~CURLURLHandle() {
 	curl_url_cleanup(handle);
+}
+
+static HTTPRequestError GetRequestError(CURLcode result, int os_errno) {
+	HTTPRequestError error;
+	switch (result) {
+	case CURLE_OPERATION_TIMEDOUT:
+		error.type = HTTPRequestErrorType::TIMEOUT;
+		break;
+	case CURLE_COULDNT_RESOLVE_PROXY:
+	case CURLE_COULDNT_RESOLVE_HOST:
+	case CURLE_COULDNT_CONNECT:
+	case CURLE_INTERFACE_FAILED:
+	case CURLE_QUIC_CONNECT_ERROR:
+	case CURLE_PROXY:
+		error.type = HTTPRequestErrorType::CONNECT;
+		break;
+	case CURLE_SSL_CONNECT_ERROR:
+	case CURLE_SSL_ENGINE_NOTFOUND:
+	case CURLE_SSL_ENGINE_SETFAILED:
+	case CURLE_SSL_ENGINE_INITFAILED:
+	case CURLE_PEER_FAILED_VERIFICATION:
+	case CURLE_SSL_CERTPROBLEM:
+	case CURLE_SSL_CIPHER:
+	case CURLE_SSL_CACERT_BADFILE:
+	case CURLE_SSL_CRL_BADFILE:
+	case CURLE_SSL_ISSUER_ERROR:
+	case CURLE_SSL_PINNEDPUBKEYNOTMATCH:
+	case CURLE_SSL_INVALIDCERTSTATUS:
+	case CURLE_SSL_CLIENTCERT:
+	case CURLE_ECH_REQUIRED:
+		error.type = HTTPRequestErrorType::TLS;
+		break;
+	case CURLE_SEND_ERROR:
+	case CURLE_RECV_ERROR:
+	case CURLE_GOT_NOTHING:
+	case CURLE_PARTIAL_FILE:
+	case CURLE_SSL_SHUTDOWN_FAILED:
+	case CURLE_HTTP2:
+	case CURLE_HTTP2_STREAM:
+	case CURLE_HTTP3:
+	case CURLE_UNRECOVERABLE_POLL:
+		error.type = HTTPRequestErrorType::TRANSPORT;
+		break;
+	case CURLE_UNSUPPORTED_PROTOCOL:
+	case CURLE_FAILED_INIT:
+	case CURLE_URL_MALFORMAT:
+	case CURLE_NOT_BUILT_IN:
+	case CURLE_WEIRD_SERVER_REPLY:
+	case CURLE_HTTP_RETURNED_ERROR:
+	// Read/write errors concern local data or callbacks, not socket I/O.
+	case CURLE_READ_ERROR:
+	case CURLE_WRITE_ERROR:
+	case CURLE_ABORTED_BY_CALLBACK:
+	case CURLE_OUT_OF_MEMORY:
+	case CURLE_RANGE_ERROR:
+	case CURLE_BAD_DOWNLOAD_RESUME:
+	case CURLE_BAD_FUNCTION_ARGUMENT:
+	case CURLE_TOO_MANY_REDIRECTS:
+	case CURLE_UNKNOWN_OPTION:
+	case CURLE_BAD_CONTENT_ENCODING:
+	case CURLE_FILESIZE_EXCEEDED:
+	case CURLE_SEND_FAIL_REWIND:
+	case CURLE_RECURSIVE_API_CALL:
+	case CURLE_AUTH_ERROR:
+	case CURLE_TOO_LARGE:
+		error.type = HTTPRequestErrorType::PROCESSING;
+		break;
+	default:
+		error.type = HTTPRequestErrorType::UNKNOWN;
+		break;
+	}
+	error.message = HTTPFSUtil::DescribeRequestError(curl_easy_strerror(result), os_errno);
+	return error;
 }
 
 struct RequestInfo {
@@ -382,8 +455,16 @@ private:
 			if (!response_started && !StartResponse()) {
 				return stopped ? 0 : size;
 			}
-			if (!stream_content || client.request_info->response_code >= 400) {
+			if (!stream_content) {
 				client.request_info->body.append(char_ptr_cast(contents), size);
+			} else if (client.request_info->response_code >= 400) {
+				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
+				// not apply to it
+				auto &body = client.request_info->body;
+				if (body.size() < HTTPFSParams::MAX_BUFFERED_ERROR_BODY) {
+					body.append(char_ptr_cast(contents),
+					            MinValue<idx_t>(size, HTTPFSParams::MAX_BUFFERED_ERROR_BODY - body.size()));
+				}
 			} else if (!request.content_handler(const_data_ptr_cast(contents), size)) {
 				stopped = true;
 				return 0;
@@ -470,7 +551,7 @@ public:
 	}
 	static void AddUserAgentIfAvailable(HTTPFSParams &http_params, HTTPHeaders &header_map) {
 		if (!http_params.user_agent.empty()) {
-			header_map.Insert("User-Agent", http_params.user_agent);
+			header_map.InsertIfAbsent("User-Agent", http_params.user_agent);
 		}
 	}
 
@@ -761,8 +842,7 @@ private:
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			response->request_error =
-			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
+			response->SetRequestError(GetRequestError(res, static_cast<int>(os_errno)));
 			return response;
 		}
 		if (include_body) {
@@ -771,16 +851,9 @@ private:
 		response->url = request_info->url;
 		response->reason = HTTPUtil::GetStatusMessage(status_code);
 		if (!request_info->header_collection.empty()) {
-			auto &response_headers = request_info->header_collection.back();
-			for (auto &header : response_headers) {
-				// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
-				if (header.first == "__RESPONSE_STATUS__") {
-					continue;
-				}
-				for (auto &value : response_headers.GetHeaderValues(header.first)) {
-					response->headers.Append(header.first, std::move(value));
-				}
-			}
+			response->headers = request_info->header_collection.back();
+			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
+			response->headers.RemoveAll("__RESPONSE_STATUS__");
 		}
 		// ResetRequestInfo();
 		return response;

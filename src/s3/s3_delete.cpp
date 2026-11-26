@@ -95,7 +95,7 @@ void S3FileSystem::RemoveFile(const string &path, optional_ptr<FileOpener> opene
 	auto &res = request_result.response;
 	if (res->HasRequestError()) {
 		throw IOException("S3 delete request for \"%s\" could not be completed: %s", request_result.context.display_url,
-		                  res->GetRequestError());
+		                  res->GetRequestError().message);
 	}
 	if (res->status != HTTPStatusCode::OK_200 && res->status != HTTPStatusCode::NoContent_204) {
 		throw S3RequestUtil::GetRequestError(request_result.context, *res);
@@ -355,7 +355,7 @@ void S3FileSystem::RemoveFiles(const vector<string> &paths, optional_ptr<FileOpe
 
 			if (res->HasRequestError()) {
 				throw IOException("S3 bulk delete request for \"%s\" could not be completed: %s",
-				                  request_context.display_url, res->GetRequestError());
+				                  request_context.display_url, res->GetRequestError().message);
 			}
 			if (res->status != HTTPStatusCode::OK_200) {
 				throw S3RequestUtil::GetRequestError(request_context, *res);

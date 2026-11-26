@@ -74,7 +74,7 @@ string HuggingFaceFileSystem::ListHFRequest(const ParsedHFUrl &url, HTTPRequestS
 	    });
 	auto res = session.Request(get_request);
 	if (res->HasRequestError()) {
-		throw IOException(res->GetRequestError() + " error for HTTP GET to '" + next_page_url + "'");
+		throw IOException(res->GetRequestError().message + " error for HTTP GET to '" + next_page_url + "'");
 	}
 	if (res->status != HTTPStatusCode::OK_200) {
 		throw HTTPFSUtil::GetHTTPStatusError(*res, RequestType::GET_REQUEST, "listing", next_page_url);

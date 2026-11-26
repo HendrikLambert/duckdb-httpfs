@@ -50,17 +50,17 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	auto session = db.instance->config.GetHTTPTransportManager().CreateSession(*con.context, server.HTTPPath());
 	auto &params = session.Parameters();
 	HTTPHeaders headers;
-	headers.Insert("Range", "bytes=0-3");
+	headers.InsertIfAbsent("Range", "bytes=0-3");
 	GetRequestInfo failed_request(server.HTTPPath(), headers, params, nullptr, nullptr);
 	failed_request.try_request = true;
 	auto failed_response = session.Request(failed_request);
 	REQUIRE(failed_response);
-	REQUIRE(failed_response->HasRequestError());
+	REQUIRE(failed_response->HasTransportError());
 
 	HeadRequestInfo completed_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	auto completed_error_response = session.Request(completed_error_request);
 	REQUIRE(completed_error_response);
-	REQUIRE_FALSE(completed_error_response->HasRequestError());
+	REQUIRE_FALSE(completed_error_response->HasTransportError());
 	REQUIRE(completed_error_response->status == HTTPStatusCode::NotFound_404);
 
 	auto hits = con.Query("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%connection_cache_hit%'");
@@ -71,7 +71,7 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	HeadRequestInfo reused_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	auto reused_error_response = session.Request(reused_error_request);
 	REQUIRE(reused_error_response);
-	REQUIRE_FALSE(reused_error_response->HasRequestError());
+	REQUIRE_FALSE(reused_error_response->HasTransportError());
 	REQUIRE(reused_error_response->status == HTTPStatusCode::NotFound_404);
 
 	hits = con.Query("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%connection_cache_hit%'");
@@ -124,9 +124,9 @@ static void RunCurlRequestHeaderScenario() {
 	HTTPFSParams params(http_util);
 	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
 	HTTPHeaders headers;
-	headers["X-Empty"] = "";
-	headers["X-Whitespace"] = " \t ";
-	headers["X-Value"] = "value";
+	headers.InsertIfAbsent("X-Empty", "");
+	headers.InsertIfAbsent("X-Whitespace", " \t ");
+	headers.InsertIfAbsent("X-Value", "value");
 	HeadRequestInfo request(server.HTTPPath(), headers, params);
 	auto response = http_util.Request(request, client);
 	REQUIRE(response);
@@ -230,7 +230,7 @@ static void RunConnectionCompatibilityScenario(HTTPFSUtil &http_util) {
 		auto changed = params;
 		modify(changed);
 		REQUIRE_FALSE(client->CanReuse(changed));
-		REQUIRE_THROWS_AS(client->Initialize(changed), InvalidInputException);
+		REQUIRE_THROWS_WITH(client->Initialize(changed), Catch::Contains("transport parameters changed"));
 	};
 	require_incompatible([](HTTPFSParams &changed) { changed.http_proxy = "other-proxy.test"; });
 	require_incompatible([](HTTPFSParams &changed) { changed.http_proxy_port = 8123; });
@@ -296,7 +296,8 @@ static void RunTransportReuseDomainBoundScenario() {
 	REQUIRE(overflow.GetTransportReuseDomain() != 0);
 	REQUIRE_FALSE(overflow.CanReuseTransport());
 	overflow.http_proxy = "changed-overflow-proxy.test";
-	REQUIRE_THROWS_AS(http_util.InitializeClient(overflow, "http://localhost"), InvalidInputException);
+	REQUIRE_THROWS_WITH(http_util.InitializeClient(overflow, "http://localhost"),
+	                    Catch::Contains("transport parameters changed"));
 }
 
 static void RunRawParametersScenario() {
@@ -373,6 +374,57 @@ TEST_CASE("Curl terminal transport errors are not reused", "[httpfs][request-ses
 	RunCurlTerminalTransportErrorIsNotReused();
 }
 
+TEST_CASE("HTTP clients classify truncated transfers as transport failures", "[httpfs][request-session]") {
+	for (const auto &backend : {"curl", "httplib"}) {
+		DYNAMIC_SECTION(backend) {
+			MockS3ServerConfig config;
+			config.range.behavior = MockS3RangeBehavior::TRUNCATE_TRANSFER;
+			config.range.behavior_requests = 1;
+			MockS3Server server(std::move(config));
+			DuckDB db(nullptr);
+			Connection con(db);
+			HTTPTestHelper::Configure(db, con, 0, backend);
+			HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+			auto session = db.instance->config.GetHTTPTransportManager().CreateSession(*con.context, server.HTTPPath());
+			HTTPHeaders headers;
+			headers.Set("Range", "bytes=0-3");
+			GetRequestInfo request(server.HTTPPath(), headers, session.Parameters(), nullptr, nullptr);
+			request.try_request = true;
+			auto response = session.Request(request);
+			REQUIRE(response);
+			CHECK(response->HasRequestError());
+			CHECK(response->HasTransportError());
+			CHECK(response->GetRequestError().type == HTTPRequestErrorType::TRANSPORT);
+			CHECK(response->ShouldRetry());
+			CHECK_FALSE(response->Success());
+			CHECK(HTTPTestHelper::CountRangeRequests(server.Observations(), 206) == 1);
+			HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+		}
+	}
+}
+
+TEST_CASE("httplib content handler cancellation is a processing error", "[httpfs][request-session]") {
+	MockS3Server server {MockS3ServerConfig()};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 2, "httplib");
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto session = db.instance->config.GetHTTPTransportManager().CreateSession(*con.context, server.HTTPPath());
+	GetRequestInfo request(
+	    server.HTTPPath(), HTTPHeaders(), session.Parameters(), [](const HTTPResponse &) { return true; },
+	    [](const_data_ptr_t, idx_t) { return false; });
+	request.try_request = true;
+	auto response = session.Request(request);
+	REQUIRE(response);
+	CHECK(response->HasRequestError());
+	CHECK_FALSE(response->HasTransportError());
+	CHECK(response->GetRequestError().type == HTTPRequestErrorType::PROCESSING);
+	CHECK(StringUtil::Contains(response->GetError(), "Connection handling canceled"));
+	CHECK_FALSE(response->Success());
+	CHECK(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200) == 1);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
 TEST_CASE("Curl response headers accept exact empty fields", "[httpfs][curl][headers]") {
 	RunCurlExactEmptyResponseHeaderScenario();
 }
@@ -398,14 +450,22 @@ TEST_CASE("HTTP clients send session headers once", "[httpfs][headers]") {
 			auto session = db.instance->config.GetHTTPTransportManager().CreateSession(*con.context, server.HTTPPath());
 			auto &params = session.Parameters();
 			HTTPHeaders headers;
-			headers.Insert("X-Both", "request");
+			headers.Append("X-Both", "first");
+			headers.Append("x-both", "second");
 			HeadRequestInfo request(server.HTTPPath(), headers, params);
 			REQUIRE(session.Request(request)->Success());
+
+			headers.Set("X-Both", "replacement");
+			HeadRequestInfo replacement(server.HTTPPath(), headers, params);
+			REQUIRE(session.Request(replacement)->Success());
+
 			auto observations = server.Observations();
-			REQUIRE(observations.size() == 1);
-			REQUIRE(MockS3HeaderValues(observations[0], "X-Session") == vector<string> {"session"});
-			// A header of the request takes precedence over a session header with the same name
-			REQUIRE(MockS3HeaderValues(observations[0], "X-Both") == vector<string> {"request"});
+			REQUIRE(observations.size() == 2);
+			for (const auto &observation : observations) {
+				REQUIRE(MockS3HeaderValues(observation, "X-Session") == vector<string> {"session"});
+			}
+			REQUIRE(MockS3HeaderValues(observations[0], "X-Both") == vector<string> {"first", "second"});
+			REQUIRE(MockS3HeaderValues(observations[1], "X-Both") == vector<string> {"replacement"});
 			HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 		}
 	}
@@ -423,7 +483,7 @@ TEST_CASE("HTTP PUT respects explicit Content-Type and retains the fallback", "[
 				const string fallback_type = "application/octet-stream";
 				HTTPHeaders headers;
 				if (explicit_header) {
-					headers.Insert("cOnTeNt-TyPe", "application/xml");
+					headers.InsertIfAbsent("cOnTeNt-TyPe", "application/xml");
 				}
 				const string body = "payload";
 				PutRequestInfo request(server.HTTPPath(), headers, params, const_data_ptr_cast(body.data()),
