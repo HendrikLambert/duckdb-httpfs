@@ -711,7 +711,8 @@ TEST_CASE("S3 upload-part request errors survive failure cleanup", "[httpfs][s3]
 				// Inject a final failed outcome with a status the caller would otherwise accept.
 				attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::OK_200);
-				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = request_error;
 				return response;
 			}
 			if (request.type == RequestType::DELETE_REQUEST) {
@@ -798,7 +799,8 @@ TEST_CASE("S3 multipart failures preserve their cause without aborting", "[httpf
 					throw error;
 				}
 				request_error = error.what();
-				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = request_error;
 			}
 			return response;
 		}
@@ -883,7 +885,8 @@ TEST_CASE("S3 multipart abort rejects returned request errors", "[httpfs][s3][up
 			if (request.type == RequestType::DELETE_REQUEST) {
 				abort_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::NoContent_204);
-				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = request_error;
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);

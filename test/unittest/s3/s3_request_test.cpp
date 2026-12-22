@@ -2172,7 +2172,7 @@ TEST_CASE("S3 rejects configured header conflicts before request dispatch", "[ht
 
 TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[httpfs][s3][error]") {
 	HTTPResponse response(HTTPStatusCode::Forbidden_403);
-	response.reason = "Forbidden by test";
+	response.message = "Forbidden by test";
 	response.body = "<Error><Code>InvalidAccessKeyId</Code><Message>bad credentials</Message>"
 	                "<AWSAccessKeyId>test-key</AWSAccessKeyId></Error>";
 	response.headers.InsertIfAbsent("x-test-request-id", "request-42");
@@ -2186,7 +2186,7 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 
 	CHECK(error.Type() == ExceptionType::HTTP);
 	CHECK(error.ExtraInfo().at("status_code") == "403");
-	CHECK(error.ExtraInfo().at("reason") == response.reason);
+	CHECK(error.ExtraInfo().at("reason") == response.message);
 	CHECK(error.ExtraInfo().at("response_body") == response.body);
 	CHECK(error.ExtraInfo().at("header_x-test-request-id") == "request-42");
 	CHECK(StringUtil::Contains(error.RawMessage(), "HTTP GET error reading 's3://bucket/key'"));
@@ -2196,15 +2196,15 @@ TEST_CASE("S3 HTTP errors preserve metadata and provider-specific context", "[ht
 	CHECK(StringUtil::Contains(error.RawMessage(), "Authentication Failure"));
 	CHECK_FALSE(StringUtil::Contains(error.RawMessage(), "hidden"));
 
-	response.reason.clear();
+	response.message.clear();
 	error = ErrorData(S3RequestUtil::GetError(auth_params, response, RequestType::GET_REQUEST, "reading", display_url));
 	CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 403 Forbidden)"));
-	CHECK(error.ExtraInfo().at("reason").empty());
+	CHECK(error.ExtraInfo().at("reason") == "Forbidden");
 }
 
 TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provider][error]") {
 	HTTPResponse bad_request(HTTPStatusCode::BadRequest_400);
-	bad_request.reason = "Bad Request";
+	bad_request.message = "Bad Request";
 	bad_request.body = "not XML";
 
 	for (const auto provider_type : {S3ProviderType::S3, S3ProviderType::GCS, S3ProviderType::R2}) {
@@ -2219,7 +2219,7 @@ TEST_CASE("S3 HTTP diagnostics stay within their provider", "[httpfs][s3][provid
 	}
 
 	HTTPResponse unauthorized(HTTPStatusCode::Unauthorized_401);
-	unauthorized.reason = "Unauthorized";
+	unauthorized.message = "Unauthorized";
 	for (const auto &entry : {pair<S3ProviderType, string> {S3ProviderType::S3, "invalid or missing credentials"},
 	                          pair<S3ProviderType, string> {S3ProviderType::GCS, "GCS authentication failed"},
 	                          pair<S3ProviderType, string> {S3ProviderType::R2, "R2 authentication failed"}}) {
@@ -2369,7 +2369,8 @@ TEST_CASE("S3 repairs returned authentication failures but not exceptions", "[ht
 		}
 		auto response = make_uniq<HTTPResponse>(HTTPStatusCode::Forbidden_403);
 		if (request_error) {
-			response->request_error = {HTTPRequestErrorType::UNKNOWN, "incomplete response"};
+			response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+			response->message = "incomplete response";
 		}
 		if (throw_failure) {
 			throw HTTPException(*response, "authentication failure");
@@ -2434,6 +2435,20 @@ TEST_CASE("S3 request retry refusal survives the outer loop finishing", "[httpfs
 	CHECK(result.response->retry_stop_reason ==
 	      (empty_quota ? HTTPRetryStopReason::HOST_QUOTA : HTTPRetryStopReason::RETRY_LIMIT));
 	CHECK(result.context.retry_stop_reason == HTTPRetryStopReason::NONE);
+	const auto error_type = client == "curl" ? HTTPRequestErrorType::TRANSPORT : HTTPRequestErrorType::UNKNOWN;
+	CHECK(result.response->request_error_type == error_type);
+	CHECK_FALSE(result.response->message.empty());
+	const string category = client == "curl" ? "TRANSPORT" : "UNKNOWN";
+	CHECK(result.response->GetDiagnostic() == category + ": " + result.response->message);
+	const string quota_note =
+	    " (retry quota for 'http://" + server.Endpoint() + "' exhausted: requests to this host keep failing)";
+	CHECK(StringUtil::Contains(result.response->message, quota_note) == empty_quota);
+	CHECK(result.response->message.find(quota_note) == result.response->message.rfind(quota_note));
+	REQUIRE_THROWS_MATCHES(
+	    HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::GET_REQUEST, result.context.display_url),
+	    std::exception,
+	    ExceptionMatches(ExceptionType::IO,
+	                     Catch::Equals(result.response->GetDiagnostic() + " error for HTTP GET to 's3://bucket/key'")));
 	CHECK(outer_attempts == 1);
 	auto observations = server.Observations();
 	CHECK(observations.size() == (empty_quota ? 1 : 3));
@@ -2562,7 +2577,7 @@ TEST_CASE("S3 request error context belongs to the final attempt", "[httpfs][s3]
 		string previous_region;
 		REQUIRE(S3RequestExecutor::SetSessionRegion(session, "published-region", previous_region));
 		auto result = make_uniq<HTTPResponse>(HTTPStatusCode::BadRequest_400);
-		result->reason = "Bad Request";
+		result->message = "Bad Request";
 		result->body = "<Error><Code>InvalidRequest</Code></Error>";
 		return HTTPResultBase {std::move(result)};
 	});

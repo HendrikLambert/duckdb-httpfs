@@ -390,7 +390,8 @@ TEST_CASE("HTTP metadata requests reject failed HEAD outcomes before using their
 				}
 				auto response = make_uniq<HTTPResponse>(failed_status);
 				response->headers.Set("Content-Length", "1234");
-				response->request_error = {HTTPRequestErrorType::UNKNOWN, "incomplete HEAD response"};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = "incomplete HEAD response";
 				return response;
 			}
 			REQUIRE(request.type == RequestType::GET_REQUEST);
@@ -504,7 +505,7 @@ TEST_CASE("HTTP metadata probes only follow eligible HEAD responses", "[httpfs][
 				head_requests++;
 				auto response = make_uniq<HTTPResponse>(
 				    follow_up && head_requests == 1 ? HTTPStatusCode::MethodNotAllowed_405 : head_status);
-				response->reason = "HEAD rejected";
+				response->message = "HEAD rejected";
 				response->headers.Set("X-Request-Id", "head-response");
 				return response;
 			}
@@ -588,19 +589,27 @@ TEST_CASE("HTTP request errors preserve diagnostics and request context", "[http
 	}
 	SECTION("plain request errors take precedence over a successful status") {
 		response.url = "https://endpoint.invalid/object?private-parameter";
-		response.request_error = {HTTPRequestErrorType::UNKNOWN, "connection closed"};
+		response.request_error_type = HTTPRequestErrorType::UNKNOWN;
+		response.message = "connection closed";
 		REQUIRE_THROWS_MATCHES(
 		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::DELETE_REQUEST, display_url), std::exception,
 		    ExceptionMatches(
 		        ExceptionType::IO,
 		        Catch::Equals("UNKNOWN: connection closed error for HTTP DELETE to 's3://bucket/object'")));
 	}
+	SECTION("empty request diagnostics retain their error category") {
+		response.request_error_type = HTTPRequestErrorType::TRANSPORT;
+		REQUIRE_THROWS_MATCHES(
+		    HTTPFSUtil::ThrowIfRequestError(response, RequestType::GET_REQUEST, display_url), std::exception,
+		    ExceptionMatches(ExceptionType::IO, Catch::Equals("TRANSPORT error for HTTP GET to 's3://bucket/object'")));
+	}
 	SECTION("exception-shaped request errors are reported as plain text") {
 		const auto type = GENERATE(ExceptionType::IO, ExceptionType::HTTP, ExceptionType::INVALID_INPUT);
 		const unordered_map<string, string> extra_info = {
 		    {"status_code", "503"}, {"response_body", "response details"}, {"header_x-request-id", "request-42"}};
 		const Exception original(extra_info, type, "callback failed");
-		response.request_error = {HTTPRequestErrorType::UNKNOWN, original.what()};
+		response.request_error_type = HTTPRequestErrorType::UNKNOWN;
+		response.message = original.what();
 		const string expected_message =
 		    "UNKNOWN: " + string(original.what()) + " error for HTTP GET to 's3://bucket/object'";
 		auto report_error = [&]() {
@@ -613,6 +622,56 @@ TEST_CASE("HTTP request errors preserve diagnostics and request context", "[http
 		};
 		REQUIRE_THROWS_MATCHES(report_error(), std::exception,
 		                       ExceptionMatches(ExceptionType::IO, Catch::Equals(expected_message)));
+	}
+}
+
+TEST_CASE("HTTP quota diagnostics preserve empty and custom messages", "[httpfs][errors][retry]") {
+	class FailingHTTPUtil : public HTTPFSUtil {
+	public:
+		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
+			attempts++;
+			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
+			response->request_error_type = error_type;
+			response->message = message;
+			return response;
+		}
+
+		HTTPRequestErrorType error_type = HTTPRequestErrorType::NONE;
+		string message;
+		idx_t attempts = 0;
+	};
+	FailingHTTPUtil http_util;
+	http_util.error_type = GENERATE(HTTPRequestErrorType::NONE, HTTPRequestErrorType::TRANSPORT);
+	http_util.message = GENERATE(string(), string("custom diagnostic"));
+	CAPTURE(http_util.error_type, http_util.message);
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.retry_quota_throttled = true;
+	auto quota = http_util.GetRetryQuota("https://endpoint.invalid");
+	REQUIRE(quota->TryAcquire(HTTPRetryQuota::INITIAL_CAPACITY));
+	GetRequestInfo request("https://endpoint.invalid/object", {}, params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK(http_util.attempts == 1);
+	CHECK(response->retry_stop_reason == HTTPRetryStopReason::HOST_QUOTA);
+	CHECK(response->request_error_type == http_util.error_type);
+	const string note = " (retry quota for 'https://endpoint.invalid' exhausted: requests to this host keep failing)";
+	const bool request_error = http_util.error_type != HTTPRequestErrorType::NONE;
+	const auto diagnostic = !request_error && http_util.message.empty() ? "Service Unavailable" : http_util.message;
+	CHECK(response->message == diagnostic + note);
+	CHECK(response->GetDiagnostic() == (request_error ? "TRANSPORT: " : "") + diagnostic + note);
+	if (request_error) {
+		REQUIRE_THROWS_MATCHES(
+		    HTTPFSUtil::ThrowIfRequestError(*response, RequestType::GET_REQUEST, "s3://bucket/object"), std::exception,
+		    ExceptionMatches(ExceptionType::IO,
+		                     Catch::Equals(response->GetDiagnostic() + " error for HTTP GET to 's3://bucket/object'")));
+	} else {
+		auto error = ErrorData(
+		    HTTPFSUtil::GetHTTPStatusError(*response, RequestType::GET_REQUEST, "reading", "s3://bucket/object"));
+		CHECK(error.ExtraInfo().at("reason") == diagnostic + note);
+		CHECK(StringUtil::Contains(error.RawMessage(), "(HTTP 503 " + diagnostic + note + ")"));
 	}
 }
 
@@ -683,9 +742,8 @@ TEST_CASE("HTTP GET request errors take precedence over precondition failures", 
 			}
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::PreconditionFailed_412);
 			if (request_error) {
-				response->request_error = {HTTPRequestErrorType::UNKNOWN,
-				                           serialized ? IOException("incomplete response").what()
-				                                      : "incomplete response"};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = serialized ? IOException("incomplete response").what() : "incomplete response";
 			}
 			return response;
 		}

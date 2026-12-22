@@ -410,7 +410,8 @@ private:
 			// Normalize intentional STOP for core without treating an aborted native transfer as complete.
 			const auto error_result =
 			    delivery_state == DeliveryState::STOPPED && result == CURLE_WRITE_ERROR ? CURLE_OK : result;
-			auto response = request.FinalizeResponse(client.GetRequestError(error_result));
+			auto response = request.FinalizeResponse(client.ClassifyRequestError(error_result),
+			                                         client.GetRequestErrorMessage(error_result));
 			// A followed intermediate response must not contribute trailers to the returned response.
 			if (result == CURLE_OK && selected_response.IsValid() &&
 			    selected_response.GetIndex() + 1 == client.request_info->header_collection.size()) {
@@ -1011,10 +1012,10 @@ private:
 		request_info->response_code = 0;
 	}
 
-	static HTTPRequestErrorType ClassifyRequestError(CURLcode error) {
+	HTTPRequestErrorType ClassifyRequestError(CURLcode error) const {
 		switch (error) {
 		case CURLE_OK:
-			return HTTPRequestErrorType::NONE;
+			return request_info->response_code == 0 ? HTTPRequestErrorType::TRANSPORT : HTTPRequestErrorType::NONE;
 		case CURLE_OPERATION_TIMEDOUT:
 			return HTTPRequestErrorType::TIMEOUT;
 		case CURLE_COULDNT_RESOLVE_PROXY:
@@ -1038,20 +1039,18 @@ private:
 		}
 	}
 
-	HTTPRequestError GetRequestError(CURLcode res) {
+	string GetRequestErrorMessage(CURLcode res) {
 		if (res != CURLcode::CURLE_OK) {
 			long os_errno = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
 			curl_easy_getinfo(*curl, CURLINFO_OS_ERRNO, &os_errno);
 			if (os_errno == 0) {
 				os_errno = curl->GetExecuteErrno();
 			}
-			return {ClassifyRequestError(res),
-			        HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
+			return HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno));
 		}
 		if (request_info->response_code == 0) {
 			// curl reported success without a status line: the connection ended before a response arrived
-			return {HTTPRequestErrorType::TRANSPORT,
-			        HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived")};
+			return HTTPFSUtil::DescribeRequestError("the connection ended before a response arrived");
 		}
 		return {};
 	}
@@ -1059,8 +1058,9 @@ private:
 	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
 		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
 		auto response = make_uniq<HTTPResponse>(status_code);
-		response->request_error = GetRequestError(res);
+		response->request_error_type = ClassifyRequestError(res);
 		if (response->HasRequestError()) {
+			response->message = GetRequestErrorMessage(res);
 			if (res == CURLE_OK) {
 				response->url = request_info->url;
 			}
@@ -1070,7 +1070,7 @@ private:
 			response->body = request_info->body;
 		}
 		response->url = request_info->url;
-		response->reason = HTTPUtil::GetStatusMessage(status_code);
+		response->message = HTTPUtil::GetStatusMessage(status_code);
 		if (!request_info->header_collection.empty()) {
 			response->headers = request_info->header_collection.back().headers;
 			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.

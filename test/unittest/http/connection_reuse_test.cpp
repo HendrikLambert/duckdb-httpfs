@@ -58,7 +58,7 @@ static void RunCurlTerminalTransportErrorIsNotReused() {
 	auto failed_response = session.Request(failed_request);
 	REQUIRE(failed_response);
 	REQUIRE(failed_response->HasRequestError());
-	CHECK(failed_response->GetRequestError().GetType() == HTTPRequestErrorType::TRANSPORT);
+	CHECK(failed_response->request_error_type == HTTPRequestErrorType::TRANSPORT);
 
 	HeadRequestInfo completed_error_request(server.HTTPPath(), HTTPHeaders(), params);
 	completed_error_request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
@@ -432,7 +432,9 @@ TEST_CASE("HTTP GET callbacks distinguish completed errors from failed transfers
 	CHECK(content == (retried ? object_data : string()));
 	CHECK(server.Observations().size() == (retried ? 2 : 1));
 	if (failed_transfer) {
-		CHECK_FALSE(response->GetRequestError().GetMessage().empty());
+		CHECK(response->request_error_type ==
+		      (use_curl ? HTTPRequestErrorType::TRANSPORT : HTTPRequestErrorType::UNKNOWN));
+		CHECK_FALSE(response->message.empty());
 		CHECK(response->HasHeader("Content-Length"));
 		CHECK(response->body == "<");
 	} else {
@@ -463,12 +465,16 @@ TEST_CASE("HTTP GET delivers range headers before content and buffers requests w
 	HTTPHeaders headers;
 	headers.Set("Range", "bytes=0-3");
 	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> delivered_response;
+	string diagnostic;
 	string content;
 	GetRequestInfo request(
 	    server.HTTPPath(), headers, params,
 	    [&](const HTTPResponse &response) {
 		    response_calls++;
 		    CHECK(response.status == HTTPStatusCode::PartialContent_206);
+		    delivered_response = &response;
+		    diagnostic = response.message;
 		    CHECK(response.GetHeaderValue("Content-Range") == "bytes 0-3/" + to_string(server.ObjectData().size()));
 		    CHECK(content.empty());
 		    CHECK(response.body.empty());
@@ -485,6 +491,10 @@ TEST_CASE("HTTP GET delivers range headers before content and buffers requests w
 	CHECK(response_calls == 1);
 	CHECK(content == server.ObjectData().substr(0, 4));
 	CHECK(response->body.empty());
+	CHECK(delivered_response.get() == response.get());
+	CHECK_FALSE(diagnostic.empty());
+	CHECK(response->message == diagnostic);
+	CHECK(response->GetDiagnostic() == diagnostic);
 
 	GetRequestInfo buffered(server.HTTPPath(), HTTPHeaders(), params, nullptr, nullptr);
 	response = http_util.Request(buffered, client);
@@ -836,7 +846,7 @@ TEST_CASE("Curl GET stopped or incomplete transfers do not publish trailers", "[
 		CHECK_FALSE(response->HasRequestError());
 		CHECK(content_calls == (stop_in_content ? 1 : 0));
 	} else {
-		CHECK(response->GetRequestError().GetType() == HTTPRequestErrorType::TRANSPORT);
+		CHECK(response->request_error_type == HTTPRequestErrorType::TRANSPORT);
 		CHECK(content_calls > 0);
 	}
 }

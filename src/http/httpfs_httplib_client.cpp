@@ -41,14 +41,13 @@ private:
 		unique_ptr<HTTPResponse> Finish(duckdb_httplib_openssl::Result result) {
 			const auto os_errno = errno;
 			request.bytes_received = total_bytes;
-			HTTPRequestError error;
 			if (result.error() != duckdb_httplib_openssl::Error::Success &&
 			    !(delivery_state == DeliveryState::STOPPED &&
 			      result.error() == duckdb_httplib_openssl::Error::Canceled)) {
-				error = {client.ClassifyRequestError(result.error()),
-				         HTTPFSUtil::DescribeRequestError(to_string(result.error()), os_errno)};
+				return request.FinalizeResponse(client.ClassifyRequestError(result.error()),
+				                                HTTPFSUtil::DescribeRequestError(to_string(result.error()), os_errno));
 			}
-			return request.FinalizeResponse(std::move(error));
+			return request.FinalizeResponse();
 		}
 
 	private:
@@ -279,7 +278,7 @@ private:
 		auto status_code = HTTPUtil::ToStatusCode(response.status);
 		auto result = make_uniq<HTTPResponse>(status_code);
 		result->body = response.body;
-		result->reason = response.reason;
+		result->message = response.reason;
 		for (auto &entry : response.headers) {
 			result->headers.Append(entry.first, entry.second);
 		}
@@ -318,8 +317,8 @@ private:
 			if (!response) {
 				response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
 			}
-			response->request_error = {ClassifyRequestError(res.error()),
-			                           HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno)};
+			response->request_error_type = ClassifyRequestError(res.error());
+			response->message = HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno);
 			return response;
 		}
 	}

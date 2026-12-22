@@ -1838,7 +1838,8 @@ TEST_CASE("S3 parallel glob reports request-error text without extra listing ret
 				// Each injected attempt goes through core's transport retries.
 				prefix_attempts++;
 				auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
-				response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
+				response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+				response->message = request_error;
 				return response;
 			}
 			return HTTPFSCurlUtil::SendRequest(request, client);

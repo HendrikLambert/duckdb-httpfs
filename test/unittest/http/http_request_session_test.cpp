@@ -184,7 +184,8 @@ TEST_CASE("HTTP transport retries bypass the client cache", "[httpfs][request-se
 		requests++;
 		if (requests == 1) {
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			response->request_error = {HTTPRequestErrorType::UNKNOWN, "stale connection"};
+			response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+			response->message = "stale connection";
 			return response;
 		}
 		REQUIRE(lifecycle.extended_client_initializations == 1);

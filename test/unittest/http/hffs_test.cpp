@@ -213,7 +213,8 @@ TEST_CASE("Hugging Face list reports exception-shaped request errors as text", "
 	public:
 		unique_ptr<HTTPResponse> SendRequest(BaseRequest &, unique_ptr<HTTPClient> &) override {
 			auto response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			response->request_error = {HTTPRequestErrorType::UNKNOWN, request_error};
+			response->request_error_type = HTTPRequestErrorType::UNKNOWN;
+			response->message = request_error;
 			return response;
 		}
 
