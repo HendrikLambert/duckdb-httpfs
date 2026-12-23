@@ -1621,7 +1621,7 @@ TEST_CASE("Curl shared redirects drain intermediate bodies before following",
 }
 
 TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on direct reuse",
-          "[httpfs][curl][shared-redirect-loop][redirect-credentials]") {
+          "[httpfs][curl][shared-redirect-loop][redirect-credentials][redirect-host]") {
 	enum class Failure { NONE, MALFORMED_LOCATION, CALLBACK_EXCEPTION };
 	const auto explicit_authorization = GENERATE(false, true);
 	const auto failure = GENERATE(Failure::NONE, Failure::MALFORMED_LOCATION, Failure::CALLBACK_EXCEPTION);
@@ -1660,6 +1660,8 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 	headers.Set("Proxy-Authorization", "Basic caller-proxy");
 	headers.Set("Cookie", "caller-cookie=1");
 	headers.Set("X-Keep", "caller header");
+	const string original_host = "caller-vhost.test";
+	headers.Set("Host", original_host);
 	GetRequestInfo request(server.HTTPPath(), headers, params);
 	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 	unique_ptr<HTTPResponse> response;
@@ -1684,6 +1686,7 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 	auto redirects = server.Observations();
 	REQUIRE(redirects.size() == 1);
 	CHECK(redirects[0].authorization == (explicit_authorization ? "Bearer caller-token" : "Bearer configured-token"));
+	CHECK(MockS3HeaderValues(redirects[0], "Host") == vector<string> {original_host});
 	CHECK(MockS3HeaderValues(redirects[0], "Cookie") == vector<string> {"caller-cookie=1"});
 	CHECK(MockS3HeaderValues(redirects[0], "Proxy-Authorization") == vector<string> {"Basic caller-proxy"});
 	auto followed = target.Observations();
@@ -1697,9 +1700,12 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 			CHECK(MockS3HeaderValues(observation, name).empty());
 		}
 		CHECK(MockS3HeaderValues(observation, "X-Keep") == vector<string> {"caller header"});
+		CHECK(MockS3HeaderValues(observation, "Host") == vector<string> {target.Endpoint()});
 	}
 	const auto followup_url = "http://" + server.Endpoint() + "/" + followup_object.bucket + "/" + followup_object.key;
-	GetRequestInfo followup(followup_url, {}, params);
+	HTTPHeaders followup_headers;
+	followup_headers.Set("Host", request.headers.GetHeaderValue("Host"));
+	GetRequestInfo followup(followup_url, followup_headers, params);
 	response = http_util.Request(followup, client);
 	REQUIRE(response);
 	REQUIRE(response->Success());
@@ -1708,11 +1714,51 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 	redirects = server.Observations();
 	REQUIRE(redirects.size() == 2);
 	CHECK(redirects[1].authorization == "Bearer configured-token");
+	CHECK(MockS3HeaderValues(redirects[1], "Host") == vector<string> {original_host});
 	CHECK(MockS3HeaderValues(redirects[1], "Proxy-Authorization").empty());
 	CHECK(MockS3HeaderValues(redirects[1], "Cookie").empty());
 	for (const auto &header : headers) {
 		CHECK(request.headers.GetHeaderValue(header.first) == header.second);
 	}
+}
+
+TEST_CASE("Curl shared redirects encode spaces in absolute Location queries",
+          "[httpfs][curl][shared-redirect-loop][redirect-query-space]") {
+	const auto escaped_query = GENERATE(false, true);
+	const string query = escaped_query ? "a%2fb%20c%25 d" : "a b";
+	const string encoded_prefix = escaped_query ? "a%2Fb%20c%25" : "a";
+	const string suffix = escaped_query ? "d" : "b";
+	CAPTURE(escaped_query);
+	MockS3ServerConfig target_config;
+	MockS3Server target(std::move(target_config));
+	MockS3ServerConfig config;
+	config.full_get.status = 302;
+	config.full_get.response_headers = {{"Location", target.HTTPPath() + "?versionId=" + query}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	GetRequestInfo request(server.HTTPPath(), {}, params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	CHECK(response->Success());
+	CHECK(response->body == target.ObjectData());
+	auto redirects = server.Observations();
+	INFO(MockS3DescribeObservations(redirects));
+	REQUIRE(redirects.size() == 1);
+	CHECK(redirects[0].status == 302);
+	auto followed = target.Observations();
+	INFO(MockS3DescribeObservations(followed));
+	REQUIRE(followed.size() == 1);
+	CHECK(followed[0].method == "GET");
+	CHECK(followed[0].status == 200);
+	CHECK(followed[0].version_id == (escaped_query ? "a/b c% d" : "a b"));
+	const auto target_prefix = followed[0].path + "?versionId=" + encoded_prefix;
+	CHECK((followed[0].target == target_prefix + "%20" + suffix || followed[0].target == target_prefix + "+" + suffix));
 }
 
 TEST_CASE("Curl PUT and PATCH deliver only final headers before streamed or buffered bodies",

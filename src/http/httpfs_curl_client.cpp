@@ -240,7 +240,8 @@ static bool SameOrigin(CURLURLHandle &lhs, CURLURLHandle &rhs) {
 }
 
 static CURLcode ParseRedirectURL(CURLURLHandle &url, const char *redirect_url) {
-	auto result = curl_url_set(url.Get(), CURLUPART_URL, redirect_url, CURLU_PATH_AS_IS | CURLU_ALLOW_SPACE);
+	auto result =
+	    curl_url_set(url.Get(), CURLUPART_URL, redirect_url, CURLU_PATH_AS_IS | CURLU_ALLOW_SPACE | CURLU_URLENCODE);
 	if (result != CURLUE_OK) {
 		// Return URL failures through core's retry and error policy, like failed transfers.
 		return result == CURLUE_UNSUPPORTED_SCHEME ? CURLE_UNSUPPORTED_PROTOCOL
@@ -877,6 +878,7 @@ private:
 		    is_post || info.type == RequestType::PUT_REQUEST || info.type == RequestType::PATCH_REQUEST;
 		bool as_get = false;
 		bool cross_origin = false;
+		bool at_origin = true;
 		CURLcode res;
 		for (idx_t hop = 0;; hop++) {
 			// At the limit, the final 3xx is delivered normally rather than followed.
@@ -898,7 +900,8 @@ private:
 				break;
 			}
 			// Once stripped, HTTP credentials stay absent even on a return to the original origin.
-			const bool next_cross_origin = cross_origin || !SameOrigin(origin_url, *next_url);
+			const bool next_at_origin = SameOrigin(origin_url, *next_url);
+			const bool next_cross_origin = cross_origin || !next_at_origin;
 			const bool next_as_get = as_get || switch_to_get;
 			if (next_cross_origin && !cross_origin) {
 				// bearer auth is handle state, not a replayed header: silence it for the remaining hops
@@ -912,13 +915,17 @@ private:
 				// Clearing POSTFIELDS selects POST, so pick GET explicitly.
 				curl->SetOption(CURLOPT_HTTPGET, 1L);
 			}
-			if (next_as_get != as_get || next_cross_origin != cross_origin) {
+			if (next_as_get != as_get || next_cross_origin != cross_origin || next_at_origin != at_origin) {
 				CURLRequestHeaders next_headers;
 				for (auto &entry : info.headers) {
 					if (next_as_get && IsBodyHeader(entry.first)) {
 						continue;
 					}
 					if (next_cross_origin && IsCredentialHeader(entry.first)) {
+						continue;
+					}
+					// A custom Host only applies at the original origin, including a return there.
+					if (!next_at_origin && StringUtil::CIEquals(entry.first, "Host")) {
 						continue;
 					}
 					next_headers.Add(entry.first, entry.second);
@@ -931,6 +938,7 @@ private:
 			}
 			as_get = next_as_get;
 			cross_origin = next_cross_origin;
+			at_origin = next_at_origin;
 			// install the next hop before the move below frees the previous hop's handle, which the
 			// option still references until then
 			curl->SetOption(CURLOPT_CURLU, next_url->Get());
