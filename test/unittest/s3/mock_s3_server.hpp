@@ -66,6 +66,8 @@ struct MockS3AuthConfig {
 	string stale_error_code = "AccessDenied";
 	//! Extra headers on rejected credentials, including repeated fields
 	vector<pair<string, string>> response_headers;
+	//! Disconnect after the first byte of a rejected-credentials response body
+	bool truncate_transfer = false;
 	string required_region;
 	MockS3RegionRedirectForm region_redirect_form = MockS3RegionRedirectForm::HEADER;
 	MockS3RefreshTarget refresh_target = MockS3RefreshTarget::HEAD;
@@ -219,13 +221,15 @@ struct MockS3PutResponseConfig {
 };
 
 struct MockS3HTTPResponseConfig {
+	//! Prepend a 103 response carrying this Location, without changing the final response headers
+	string early_hints_location;
 	string object_put_body;
 	string object_delete_body;
 	//! Zero retains the default 204/200 selection based on whether a body is configured
 	int object_delete_status = 0;
 	string options_body;
-	//! Send the OPTIONS body chunked with these trailers
-	vector<pair<string, string>> options_trailers;
+	//! Send object PUT, DELETE and OPTIONS bodies chunked with these trailers
+	vector<pair<string, string>> response_trailers;
 };
 
 struct MockS3UploadConfig {

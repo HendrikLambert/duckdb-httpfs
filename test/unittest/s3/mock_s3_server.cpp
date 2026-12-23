@@ -89,7 +89,8 @@ static ssize_t WriteMockResponseHeaders(httplib::Stream &stream, httplib::Header
 }
 
 static void SetChunkedResponse(httplib::Response &response, const string &data,
-                               const vector<pair<string, string>> &response_trailers, bool truncate = false) {
+                               const vector<pair<string, string>> &response_trailers, bool truncate = false,
+                               const string &content_type = "application/octet-stream") {
 	httplib::Headers trailers;
 	string trailer_names;
 	for (const auto &trailer : response_trailers) {
@@ -102,7 +103,7 @@ static void SetChunkedResponse(httplib::Response &response, const string &data,
 		response.set_header("Trailer", trailer_names);
 	}
 	response.body.clear();
-	response.set_chunked_content_provider("application/octet-stream",
+	response.set_chunked_content_provider(content_type,
 	                                      [&data, trailers, truncate](size_t offset, httplib::DataSink &sink) {
 		                                      if (offset >= data.size()) {
 			                                      if (truncate) {
@@ -387,7 +388,17 @@ public:
 		if (config.range.behavior == MockS3RangeBehavior::SHORT_SUCCESS && config.range.behavior_requests > 0) {
 			server.set_keep_alive_max_count(1);
 		}
-		if (config.metadata.exact_empty_response_headers) {
+		if (!config.http_response.early_hints_location.empty()) {
+			server.set_header_writer([this](httplib::Stream &stream, httplib::Headers &headers) {
+				// httplib buffers the final status line before calling the header writer, before any socket write.
+				auto &buffer = static_cast<httplib::detail::BufferStream &>(stream);
+				auto prefix = "HTTP/1.1 103 Early Hints\r\nLocation: " + config.http_response.early_hints_location +
+				              "\r\n\r\n" + buffer.get_buffer();
+				buffer = httplib::detail::BufferStream();
+				stream.write(prefix.data(), prefix.size());
+				return WriteMockResponseHeaders(stream, headers);
+			});
+		} else if (config.metadata.exact_empty_response_headers) {
 			server.set_header_writer(WriteMockResponseHeaders);
 		}
 		// Keep-alive connections pin a worker until they close; size the pool above any client fan-out under test.
@@ -698,6 +709,14 @@ public:
 		for (const auto &header : config.auth.response_headers) {
 			response.set_header(header.first, header.second);
 		}
+		if (config.auth.truncate_transfer) {
+			response.set_content_provider(response.body.size(), "application/xml",
+			                              [](size_t, size_t, httplib::DataSink &sink) {
+				                              sink.write("<", 1);
+				                              return false;
+			                              });
+			response.body.clear();
+		}
 		Record(request, response.status);
 	}
 
@@ -736,6 +755,10 @@ public:
 			uploaded_object = request.body;
 			if (!config.http_response.object_put_body.empty()) {
 				response.set_content(config.http_response.object_put_body, "application/octet-stream");
+			}
+			if (!config.http_response.response_trailers.empty()) {
+				SetChunkedResponse(response, config.http_response.object_put_body,
+				                   config.http_response.response_trailers);
 			}
 		}
 		Record(request, response.status);
@@ -1195,6 +1218,11 @@ public:
 		} else {
 			response.status = 200;
 			response.set_content(config.http_response.object_delete_body, "application/octet-stream");
+		}
+		if (!config.http_response.response_trailers.empty()) {
+			SetChunkedResponse(response, config.http_response.object_delete_body,
+			                   config.http_response.response_trailers, false,
+			                   response.get_header_value("Content-Type"));
 		}
 		Record(request, response.status);
 	}
@@ -1679,9 +1707,7 @@ public:
 		});
 
 		server.Patch(route_path, [this](const httplib::Request &request, httplib::Response &response) {
-			response.status = 200;
-			response.set_content(request.body, "application/octet-stream");
-			Record(request, response.status);
+			HandleObjectPut(request, response);
 		});
 
 		server.Post(route_path, [this](const httplib::Request &request, httplib::Response &response) {
@@ -1712,11 +1738,15 @@ public:
 
 		if (!config.http_response.options_body.empty()) {
 			server.Options(route_path, [this](const httplib::Request &request, httplib::Response &response) {
+				if (ShouldRejectStaleCredentials(request)) {
+					SendAuthFailure(request, response);
+					return;
+				}
 				response.status = 200;
 				response.set_content(config.http_response.options_body, "application/octet-stream");
-				if (!config.http_response.options_trailers.empty()) {
+				if (!config.http_response.response_trailers.empty()) {
 					SetChunkedResponse(response, config.http_response.options_body,
-					                   config.http_response.options_trailers);
+					                   config.http_response.response_trailers);
 				}
 				Record(request, response.status);
 			});

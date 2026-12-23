@@ -6,6 +6,7 @@
 #include "http/http_request_session.hpp"
 #include "http/http_state.hpp"
 #include "http/httpfs_client.hpp"
+#include "http/httpfs_curl_client.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
@@ -13,6 +14,36 @@
 namespace duckdb {
 
 namespace {
+
+static void WithRedirectRequest(const string &method, const string &url, const HTTPHeaders &headers,
+                                HTTPFSParams &params, const string &payload,
+                                const std::function<void(BaseRequest &)> &run) {
+	if (method == "GET") {
+		GetRequestInfo request(url, headers, params);
+		run(request);
+	} else if (method == "HEAD") {
+		HeadRequestInfo request(url, headers, params);
+		run(request);
+	} else if (method == "DELETE") {
+		DeleteRequestInfo request(url, headers, params);
+		run(request);
+	} else if (method == "OPTIONS") {
+		OptionsRequestInfo request(url, headers, params);
+		run(request);
+	} else if (method == "PUT") {
+		PutRequestInfo request(url, headers, params, const_data_ptr_cast(payload.data()), payload.size(), "text/plain");
+		run(request);
+	} else if (method == "PATCH") {
+		PatchRequestInfo request(url, headers, params, const_data_ptr_cast(payload.data()), payload.size(),
+		                         "text/plain");
+		run(request);
+	} else {
+		REQUIRE((method == "POST" || method == "GET-with-body"));
+		PostRequestInfo request(url, headers, params, const_data_ptr_cast(payload.data()), payload.size());
+		request.send_post_as_get_request = method == "GET-with-body";
+		run(request);
+	}
+}
 
 static void RunCompletedErrorFollowup(const string &client_implementation) {
 	MockS3ServerConfig config;
@@ -577,6 +608,9 @@ TEST_CASE("HTTP GET consumer stops and exceptions do not retry and allow client 
 	}
 	CHECK(response_calls == 1);
 	CHECK(content_calls == (stop_in_body ? 1 : 0));
+	if (use_curl) {
+		CHECK(request.bytes_received > 0);
+	}
 	CHECK(server.Observations().size() == 1);
 	GetRequestInfo followup(server.HTTPPath(), HTTPHeaders(), params);
 	auto response = http_util.Request(followup, client);
@@ -695,7 +729,1376 @@ TEST_CASE("HTTP GET delivers final 204 headers once", "[httpfs][get-completion]"
 	CHECK(response->body.empty());
 }
 
-TEST_CASE("HTTPFS rejects unsupported response callbacks before sending", "[httpfs][unsupported-callbacks]") {
+TEST_CASE("Curl terminal GET redirects deliver headers and the complete body",
+          "[httpfs][curl][get-response-delivery]") {
+	const auto redirect_case = GENERATE(0, 1, 2);
+	CAPTURE(redirect_case);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer terminal-redirect";
+	config.auth.stale_status = 302;
+	if (redirect_case == 0) {
+		config.auth.response_headers.emplace_back("Location", "/must-not-follow");
+	} else if (redirect_case == 2) {
+		config.auth.response_headers.emplace_back("Location", "");
+	}
+	const auto expected =
+	    "<Error><Code>" + config.auth.stale_error_code + "</Code><Message>stale credentials</Message></Error>";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = redirect_case != 0;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer terminal-redirect");
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    callback_response = &response;
+		    CHECK(response.status == HTTPStatusCode::Found_302);
+		    CHECK(response.GetHeaderValue("Content-Length") == to_string(expected.size()));
+		    CHECK(response.HasHeader("Location") == (redirect_case != 1));
+		    if (redirect_case == 2) {
+			    CHECK(response.GetHeaderValue("Location").empty());
+		    }
+		    CHECK(response.body.empty());
+		    CHECK(content.empty());
+		    return HTTPResponseAction::CONTINUE;
+	    },
+	    [&](const_data_ptr_t data, idx_t size) {
+		    CHECK(response_calls == 1);
+		    content.append(const_char_ptr_cast(data), size);
+		    return HTTPResponseAction::CONTINUE;
+	    });
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::Found_302);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content == expected);
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == expected.size());
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == "GET");
+	CHECK(observations[0].status == 302);
+}
+
+TEST_CASE("Curl GET delivers only the followed response to core", "[httpfs][curl][get-response-delivery]") {
+	const auto change_request_params = GENERATE(false, true);
+	CAPTURE(change_request_params);
+	const auto redirect_status = 302;
+	MockS3ServerConfig target_config;
+	target_config.full_get.response_headers.emplace_back("X-Final", "final");
+	MockS3Server target(std::move(target_config));
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer redirect";
+	config.auth.stale_status = redirect_status;
+	config.auth.response_headers.emplace_back("Location", "");
+	config.auth.response_headers.emplace_back("Location", target.HTTPPath());
+	config.auth.response_headers.emplace_back("X-Intermediate", "intermediate");
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer redirect");
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	GetRequestInfo request(server.HTTPPath(), headers, params, [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK(response.GetHeaderValue("X-Final") == "final");
+		CHECK_FALSE(response.HasHeader("X-Intermediate"));
+		CHECK(response.body.empty());
+		return HTTPResponseAction::CONTINUE;
+	});
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto client = http_util.InitializeClient(params, request.proto_host_port);
+	if (change_request_params) {
+		// A supplied client retains its configured follow policy.
+		params.follow_location = false;
+	}
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->body == target.ObjectData());
+	CHECK(request.bytes_received == target.ObjectData().size());
+	auto redirects = server.Observations();
+	REQUIRE(redirects.size() == 1);
+	CHECK(redirects[0].method == "GET");
+	CHECK(redirects[0].status == redirect_status);
+	auto final_requests = target.Observations();
+	REQUIRE(final_requests.size() == 1);
+	CHECK(final_requests[0].method == "GET");
+	CHECK(final_requests[0].status == 200);
+}
+
+TEST_CASE("Curl failed GET redirects do not publish intermediate headers", "[httpfs][curl][get-response-delivery]") {
+	const string location = GENERATE("unsupported-httpfs-test://invalid.test/file", "http://[invalid-ipv6]/file");
+	CAPTURE(location);
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer redirect";
+	config.auth.stale_status = 302;
+	config.auth.response_headers.emplace_back("Location", location);
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer redirect");
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &) {
+		    response_calls++;
+		    return HTTPResponseAction::CONTINUE;
+	    },
+	    [&](const_data_ptr_t, idx_t) {
+		    content_calls++;
+		    return HTTPResponseAction::CONTINUE;
+	    });
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK(response->HasRequestError());
+	CHECK(response_calls == 0);
+	CHECK(content_calls == 0);
+	CHECK(response->body.empty());
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 2);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == "GET");
+		CHECK(observation.status == 302);
+	}
+}
+
+TEST_CASE("Curl bodyless GET 304 is terminal even with Location", "[httpfs][curl][get-response-delivery]") {
+	const auto has_location = GENERATE(false, true);
+	CAPTURE(has_location);
+	MockS3Server target {MockS3ServerConfig()};
+	MockS3ServerConfig config;
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_authorization = "Bearer not-modified";
+	config.auth.stale_status = 304;
+	if (has_location) {
+		config.auth.response_headers = {{"Location", ""}, {"Location", target.HTTPPath()}};
+	}
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	HTTPHeaders headers;
+	headers.Set("Authorization", "Bearer not-modified");
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	GetRequestInfo request(
+	    server.HTTPPath(), headers, params,
+	    [&](const HTTPResponse &response) {
+		    response_calls++;
+		    callback_response = &response;
+		    CHECK(response.status == HTTPStatusCode::NotModified_304);
+		    CHECK(response.HasHeader("Location") == has_location);
+		    CHECK(response.body.empty());
+		    return HTTPResponseAction::CONTINUE;
+	    },
+	    [&](const_data_ptr_t, idx_t) {
+		    content_calls++;
+		    return HTTPResponseAction::CONTINUE;
+	    });
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::NotModified_304);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content_calls == 0);
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == 0);
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == "GET");
+	CHECK(observations[0].status == 304);
+	CHECK(target.Observations().empty());
+}
+
+TEST_CASE("Curl HEAD and bodyless DELETE deliver final headers once", "[httpfs][curl][response-delivery]") {
+	const auto use_delete = GENERATE(false, true);
+	CAPTURE(use_delete);
+	MockS3Server server {MockS3ServerConfig()};
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	HeadRequestInfo head(server.HTTPPath(), HTTPHeaders(), params);
+	DeleteRequestInfo delete_request(server.HTTPPath(), HTTPHeaders(), params);
+	BaseRequest &request = use_delete ? static_cast<BaseRequest &>(delete_request) : static_cast<BaseRequest &>(head);
+	const auto expected_status = use_delete ? HTTPStatusCode::NoContent_204 : HTTPStatusCode::OK_200;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == expected_status);
+		CHECK(response.body.empty());
+		if (!use_delete) {
+			CHECK(response.GetHeaderValue("Content-Length") == to_string(server.ObjectData().size()));
+		}
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		content_calls++;
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == expected_status);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content_calls == 0);
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == 0);
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == (use_delete ? "DELETE" : "HEAD"));
+	CHECK(observations[0].status == (use_delete ? 204 : 200));
+	CHECK(observations[0].body_size == 0);
+}
+
+TEST_CASE("Curl DELETE and OPTIONS deliver headers before streamed or buffered bodies",
+          "[httpfs][curl][response-delivery]") {
+	const auto use_delete = GENERATE(false, true);
+	const auto stream = GENERATE(false, true);
+	CAPTURE(use_delete, stream);
+	MockS3ServerConfig config;
+	config.http_response.object_delete_body = "delete response";
+	config.http_response.options_body = "options response";
+	const auto expected = use_delete ? config.http_response.object_delete_body : config.http_response.options_body;
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	DeleteRequestInfo delete_request(server.HTTPPath(), HTTPHeaders(), params);
+	OptionsRequestInfo options(server.HTTPPath(), HTTPHeaders(), params);
+	BaseRequest &request =
+	    use_delete ? static_cast<BaseRequest &>(delete_request) : static_cast<BaseRequest &>(options);
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK(response.GetHeaderValue("Content-Length") == to_string(expected.size()));
+		CHECK(response.body.empty());
+		CHECK(content.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	if (stream) {
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+			CHECK(response_calls == 1);
+			content.append(const_char_ptr_cast(data), size);
+			return HTTPResponseAction::CONTINUE;
+		};
+	}
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content == (stream ? expected : string()));
+	CHECK(response->body == (stream ? string() : expected));
+	CHECK(request.bytes_received == expected.size());
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == (use_delete ? "DELETE" : "OPTIONS"));
+	CHECK(observations[0].status == 200);
+	CHECK(observations[0].body_size == 0);
+}
+
+TEST_CASE("Curl GET DELETE and OPTIONS preserve trailers on the delivered response",
+          "[httpfs][curl][response-trailers]") {
+	const string method = GENERATE("GET", "DELETE", "OPTIONS");
+	CAPTURE(method);
+	MockS3ServerConfig config;
+	const string expected = "chunked response body";
+	const vector<pair<string, string>> trailers = {
+	    {"X-Trailer-Only", "trailer"}, {"X-Repeated", "first"}, {"X-Repeated", "second"}};
+	config.object.data = expected;
+	config.full_get.chunked = true;
+	config.full_get.response_headers.emplace_back("X-Repeated", "initial");
+	config.full_get.response_trailers = trailers;
+	config.http_response.object_delete_body = expected;
+	config.http_response.options_body = expected;
+	config.http_response.response_trailers = trailers;
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	GetRequestInfo get(server.HTTPPath(), HTTPHeaders(), params);
+	DeleteRequestInfo delete_request(server.HTTPPath(), HTTPHeaders(), params);
+	OptionsRequestInfo options(server.HTTPPath(), HTTPHeaders(), params);
+	BaseRequest &request = method == "GET"      ? static_cast<BaseRequest &>(get)
+	                       : method == "DELETE" ? static_cast<BaseRequest &>(delete_request)
+	                                            : static_cast<BaseRequest &>(options);
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	HTTPHeaders initial_headers;
+	vector<string> repeated = method == "GET" ? vector<string> {"initial"} : vector<string> {};
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK(response.body.empty());
+		CHECK_FALSE(response.HasHeader("X-Trailer-Only"));
+		CHECK_FALSE(response.HasHeader("__RESPONSE_STATUS__"));
+		if (repeated.empty()) {
+			CHECK_FALSE(response.HasHeader("X-Repeated"));
+		} else {
+			CHECK(response.headers.GetHeaderValues("X-Repeated") == repeated);
+		}
+		CHECK(response.GetHeaderValue("Transfer-Encoding") == "chunked");
+		CHECK(response.GetHeaderValue("Trailer") == "X-Trailer-Only, X-Repeated");
+		CHECK(response.GetHeaderValue("Content-Type") == "application/octet-stream");
+		initial_headers = response.headers;
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->body == expected);
+	CHECK(request.bytes_received == expected.size());
+	REQUIRE(response->HasHeader("X-Trailer-Only"));
+	CHECK(response->headers.GetHeaderValues("X-Trailer-Only") == vector<string> {"trailer"});
+	repeated.emplace_back("first");
+	repeated.emplace_back("second");
+	CHECK(response->headers.GetHeaderValues("X-Repeated") == repeated);
+	CHECK_FALSE(response->HasHeader("__RESPONSE_STATUS__"));
+	for (const auto &header : initial_headers) {
+		if (!StringUtil::CIEquals(header.first, "X-Repeated")) {
+			CHECK(response->headers.GetHeaderValues(header.first) == initial_headers.GetHeaderValues(header.first));
+		}
+	}
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == method);
+	CHECK(observations[0].status == 200);
+	CHECK(observations[0].body_size == 0);
+}
+
+TEST_CASE("Curl completed DELETE responses merge trailers after headers delivery",
+          "[httpfs][curl][response-trailers]") {
+	const auto status = GENERATE(200, 503);
+	const auto has_body = GENERATE(false, true);
+	CAPTURE(status, has_body);
+	MockS3ServerConfig config;
+	const string expected = has_body ? "response body" : "";
+	config.http_response.object_delete_status = status;
+	config.http_response.object_delete_body = expected;
+	config.http_response.response_trailers = {{"X-Trailer-Only", "trailer"}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	DeleteRequestInfo request(server.HTTPPath(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPUtil::ToStatusCode(status));
+		CHECK_FALSE(response.HasHeader("X-Trailer-Only"));
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+		CHECK(response_calls == 1);
+		content_calls++;
+		content.append(const_char_ptr_cast(data), size);
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPUtil::ToStatusCode(status));
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK((content_calls > 0) == has_body);
+	CHECK(content == expected);
+	CHECK(response->body.empty());
+	REQUIRE(response->HasHeader("X-Trailer-Only"));
+	CHECK(response->headers.GetHeaderValues("X-Trailer-Only") == vector<string> {"trailer"});
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == "DELETE");
+	CHECK(observations[0].status == status);
+}
+
+TEST_CASE("Curl direct clients restore upload callbacks after HEAD OPTIONS and DELETE",
+          "[httpfs][curl][direct-client-reuse]") {
+	const string method = GENERATE("HEAD", "OPTIONS", "DELETE");
+	CAPTURE(method);
+	MockS3ServerConfig config;
+	const string put_response_body = "put response";
+	const string first_response_body = "first response";
+	config.http_response.object_put_body = put_response_body;
+	config.http_response.response_trailers = {{"X-Trailer-Only", "trailer"}};
+	config.http_response.object_delete_body = first_response_body;
+	config.http_response.options_body = first_response_body;
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	HeadRequestInfo head(server.HTTPPath(), HTTPHeaders(), params);
+	OptionsRequestInfo options(server.HTTPPath(), HTTPHeaders(), params);
+	DeleteRequestInfo delete_request(server.HTTPPath(), HTTPHeaders(), params);
+	BaseRequest &request = method == "HEAD"      ? static_cast<BaseRequest &>(head)
+	                       : method == "OPTIONS" ? static_cast<BaseRequest &>(options)
+	                                             : static_cast<BaseRequest &>(delete_request);
+	idx_t response_calls = 0;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		CHECK(response.body.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+		CHECK(response_calls == 1);
+		content.append(const_char_ptr_cast(data), size);
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response_calls == 1);
+	CHECK(response->body.empty());
+	CHECK(content == (method == "HEAD" ? string() : first_response_body));
+
+	const string upload_body = "followup upload";
+	PutRequestInfo put(server.HTTPPath(), HTTPHeaders(), params, const_data_ptr_cast(upload_body.data()),
+	                   upload_body.size(), "application/octet-stream");
+	auto put_response = http_util.Request(put, client);
+	REQUIRE(put_response);
+	REQUIRE(put_response->Success());
+	CHECK(put_response->body == put_response_body);
+	CHECK(put_response->headers.GetHeaderValues("ETag") == vector<string> {"\"httpfs-refresh-test-upload-etag\""});
+	CHECK(put_response->GetHeaderValue("Transfer-Encoding") == "chunked");
+	REQUIRE(put_response->HasHeader("X-Trailer-Only"));
+	CHECK(put_response->headers.GetHeaderValues("X-Trailer-Only") == vector<string> {"trailer"});
+	CHECK(response_calls == 1);
+	CHECK(content == (method == "HEAD" ? string() : first_response_body));
+	CHECK(server.UploadedObject() == upload_body);
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 2);
+	CHECK(observations[0].method == method);
+	CHECK(observations[0].status == 200);
+	CHECK(observations[0].body_size == 0);
+	CHECK(observations[1].method == "PUT");
+	CHECK(observations[1].status == 200);
+	CHECK(observations[1].body_size == upload_body.size());
+	CHECK(observations[1].body_digest == MockS3DigestBody(upload_body));
+}
+
+TEST_CASE("Curl POST delivers headers before streamed or buffered bodies", "[httpfs][curl][post-response-delivery]") {
+	const auto send_post_as_get_request = GENERATE(false, true);
+	const auto stream = GENERATE(false, true);
+	CAPTURE(send_post_as_get_request, stream);
+	MockS3ServerConfig config;
+	const string post_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	                         "<InitiateMultipartUploadResult><UploadId>" +
+	                         config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
+	MockS3Server server(std::move(config));
+	const string expected = send_post_as_get_request ? server.ObjectData() : post_body;
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "initial post payload";
+	PostRequestInfo request(server.HTTPPath() + (send_post_as_get_request ? "" : "?uploads="), HTTPHeaders(), params,
+	                        const_data_ptr_cast(payload.data()), payload.size());
+	request.send_post_as_get_request = send_post_as_get_request;
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK(response.url == request.url);
+		CHECK(response.GetHeaderValue("Content-Type") ==
+		      (send_post_as_get_request ? "application/octet-stream" : "application/xml"));
+		CHECK(response.GetHeaderValue("Content-Length") == to_string(expected.size()));
+		CHECK(response.body.empty());
+		CHECK(content.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	if (stream) {
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+			CHECK(response_calls == 1);
+			content.append(const_char_ptr_cast(data), size);
+			return HTTPResponseAction::CONTINUE;
+		};
+	}
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content == (stream ? expected : string()));
+	CHECK(response->body == (stream ? string() : expected));
+	CHECK(request.bytes_received == expected.size());
+
+	const string followup_payload = "longer followup post payload";
+	PostRequestInfo followup(server.HTTPPath() + "?uploads=", HTTPHeaders(), params,
+	                         const_data_ptr_cast(followup_payload.data()), followup_payload.size());
+	auto followup_response = http_util.Request(followup, client);
+	REQUIRE(followup_response);
+	REQUIRE(followup_response->Success());
+	CHECK(followup_response->body == post_body);
+	CHECK(followup.bytes_received == post_body.size());
+	CHECK(response_calls == 1);
+	CHECK(content == (stream ? expected : string()));
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 2);
+	CHECK(observations[0].method == (send_post_as_get_request ? "GET" : "POST"));
+	CHECK(observations[0].status == 200);
+	CHECK(observations[0].target == request.path);
+	CHECK(observations[0].body_size == payload.size());
+	CHECK(observations[0].body_digest == MockS3DigestBody(payload));
+	CHECK(observations[1].method == "POST");
+	CHECK(observations[1].status == 200);
+	CHECK(observations[1].target == followup.path);
+	CHECK(observations[1].body_size == followup_payload.size());
+	CHECK(observations[1].body_digest == MockS3DigestBody(followup_payload));
+}
+
+TEST_CASE("Curl POST consumer stops and exceptions restore direct client callbacks",
+          "[httpfs][curl][post-response-delivery]") {
+	const auto throw_in_callback = GENERATE(false, true);
+	CAPTURE(throw_in_callback);
+	MockS3ServerConfig config;
+	config.http_response.object_put_body = "followup put response";
+	const auto put_body = config.http_response.object_put_body;
+	const string expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	                        "<InitiateMultipartUploadResult><UploadId>" +
+	                        config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "post before consumer exception";
+	PostRequestInfo request(server.HTTPPath() + "?uploads=", HTTPHeaders(), params, const_data_ptr_cast(payload.data()),
+	                        payload.size());
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		CHECK(response.status == HTTPStatusCode::OK_200);
+		CHECK(response.body.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) -> HTTPResponseAction {
+		CHECK(response_calls == 1);
+		content_calls++;
+		if (throw_in_callback) {
+			throw IOException("post consumer callback failed");
+		}
+		return HTTPResponseAction::STOP;
+	};
+	if (throw_in_callback) {
+		REQUIRE_THROWS_WITH(http_util.Request(request, client), Catch::Contains("post consumer callback failed"));
+	} else {
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->Success());
+		CHECK(response->body.empty());
+	}
+	CHECK(response_calls == 1);
+	CHECK(content_calls == 1);
+	CHECK(request.bytes_received > 0);
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == "POST");
+	CHECK(observations[0].status == 200);
+	CHECK(observations[0].body_size == payload.size());
+	CHECK(observations[0].body_digest == MockS3DigestBody(payload));
+
+	const string upload_body = "upload after post exception";
+	PutRequestInfo followup(server.HTTPPath(), HTTPHeaders(), params, const_data_ptr_cast(upload_body.data()),
+	                        upload_body.size(), "application/octet-stream");
+	auto response = http_util.Request(followup, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == put_body);
+	CHECK(server.UploadedObject() == upload_body);
+
+	// Reusing the request must clear stopped delivery and any deferred exception.
+	request.response_headers_handler = nullptr;
+	request.response_content_handler = nullptr;
+	auto post_response = http_util.Request(request, client);
+	REQUIRE(post_response);
+	REQUIRE(post_response->Success());
+	CHECK(post_response->body == expected);
+	CHECK(request.bytes_received == expected.size());
+	CHECK(response_calls == 1);
+	CHECK(content_calls == 1);
+	observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 3);
+	CHECK(observations[1].method == "PUT");
+	CHECK(observations[1].status == 200);
+	CHECK(observations[1].body_size == upload_body.size());
+	CHECK(observations[1].body_digest == MockS3DigestBody(upload_body));
+	CHECK(observations[2].method == "POST");
+	CHECK(observations[2].status == 200);
+	CHECK(observations[2].body_size == payload.size());
+	CHECK(observations[2].body_digest == MockS3DigestBody(payload));
+}
+
+TEST_CASE("Curl POST preserves partial delivery errors and supports request reuse",
+          "[httpfs][curl][post-response-delivery]") {
+	MockS3ServerConfig config;
+	config.failures.transient_post_failures = 1;
+	config.failures.truncate_failure_transfer = true;
+	const string expected = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	                        "<InitiateMultipartUploadResult><UploadId>" +
+	                        config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "post with truncated response";
+	PostRequestInfo request(server.HTTPPath() + "?uploads=", HTTPHeaders(), params, const_data_ptr_cast(payload.data()),
+	                        payload.size());
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.body.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+		CHECK(callback_response.get() != nullptr);
+		content.append(const_char_ptr_cast(data), size);
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	REQUIRE(response->HasRequestError());
+	CHECK(response->request_error_type == HTTPRequestErrorType::TRANSPORT);
+	CHECK(response->status == HTTPStatusCode::BadRequest_400);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->HasHeader("Content-Length"));
+	CHECK(response->body.empty());
+	CHECK(content == "<");
+	CHECK(request.bytes_received == content.size());
+
+	content.clear();
+	callback_response = nullptr;
+	response = http_util.Request(request, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response_calls == 2);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->body.empty());
+	CHECK(content == expected);
+	CHECK(request.bytes_received == expected.size());
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 2);
+	CHECK(observations[0].status == 400);
+	CHECK(observations[1].status == 200);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == "POST");
+		CHECK(observation.body_size == payload.size());
+		CHECK(observation.body_digest == MockS3DigestBody(payload));
+	}
+}
+
+TEST_CASE("Curl shared redirects preserve method policy and original request delivery",
+          "[httpfs][curl][shared-redirect-loop][redirect-method-policy]") {
+	const string method = GENERATE("GET", "HEAD", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
+	const auto status = GENERATE(301, 302, 303, 307, 308);
+	CAPTURE(method, status);
+	const bool post = method == "POST" || method == "GET-with-body";
+	const bool has_body = post || method == "PUT" || method == "PATCH";
+	const bool drops_body = has_body && (status == 303 || (post && (status == 301 || status == 302)));
+	const string wire_method = method == "GET-with-body" ? "GET" : method;
+	const string final_method = drops_body ? "GET" : wire_method;
+	const string payload = "redirected request body";
+	MockS3ServerConfig target_config;
+	const string post_response = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	                             "<InitiateMultipartUploadResult><UploadId>" +
+	                             target_config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
+	const string expected = final_method == "HEAD" ? "" : final_method == "POST" ? post_response : "terminal body";
+	target_config.object.data = "terminal body";
+	target_config.http_response.object_put_body = "terminal body";
+	target_config.http_response.object_delete_body = "terminal body";
+	target_config.http_response.options_body = "terminal body";
+	target_config.full_get.chunked = true;
+	target_config.full_get.response_trailers = {{"X-Terminal-Trailer", "trailer"}};
+	target_config.http_response.response_trailers = target_config.full_get.response_trailers;
+	MockS3Server target(std::move(target_config));
+	MockS3ServerConfig config;
+	config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+	config.auth.stale_status = status;
+	config.auth.response_headers = {{"Location", target.HTTPPath() + "?uploads="}, {"X-Intermediate", "redirect"}};
+	config.http_response.options_body = "unused";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	HTTPHeaders headers;
+	headers.Set("X-Keep", "caller header");
+	if (has_body) {
+		headers.Set("cOnTeNt-LeNgTh", to_string(payload.size()));
+		headers.Set("cOnTeNt-TyPe", "text/plain");
+		headers.Set("Content-MD5", "caller-md5");
+		headers.Set("x-amz-content-sha256", "caller-sha256");
+		headers.Set("X-Amz-Checksum-Crc32", "caller-checksum");
+	}
+	const auto url = server.HTTPPath() + "?uploads=";
+	WithRedirectRequest(method, url, headers, params, payload, [&](BaseRequest &request) {
+		const auto original_type = request.type;
+		const auto original_path = request.path;
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		idx_t response_calls = 0;
+		optional_ptr<const HTTPResponse> callback_response;
+		string content;
+		request.response_content_handler = [](const_data_ptr_t, idx_t) {
+			FAIL("The original request's updated content callback must be used");
+			return HTTPResponseAction::STOP;
+		};
+		request.response_headers_handler = [&](const HTTPResponse &response) {
+			response_calls++;
+			callback_response = &response;
+			CHECK(response.status == HTTPStatusCode::OK_200);
+			CHECK(response.url == url);
+			CHECK_FALSE(response.HasHeader("X-Intermediate"));
+			CHECK_FALSE(response.HasHeader("X-Terminal-Trailer"));
+			CHECK(response.body.empty());
+			CHECK(content.empty());
+			// Delivery must keep using the caller's request, including callback changes made here.
+			request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+				CHECK(response_calls == 1);
+				content.append(const_char_ptr_cast(data), size);
+				return HTTPResponseAction::CONTINUE;
+			};
+			return HTTPResponseAction::CONTINUE;
+		};
+		auto response = http_util.Request(request);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::OK_200);
+		CHECK(response_calls == 1);
+		CHECK(callback_response.get() == response.get());
+		CHECK(response->url == url);
+		CHECK(response->body.empty());
+		if (final_method != "HEAD" && final_method != "POST") {
+			CHECK(response->GetHeaderValue("X-Terminal-Trailer") == "trailer");
+		}
+		CHECK(content == expected);
+		CHECK(request.bytes_received == expected.size());
+		CHECK(request.type == original_type);
+		CHECK(request.url == url);
+		CHECK(request.path == original_path);
+		for (const auto &header : headers) {
+			CHECK(request.headers.GetHeaderValue(header.first) == header.second);
+		}
+	});
+	auto redirects = server.Observations();
+	auto followed = target.Observations();
+	INFO(MockS3DescribeObservations(redirects));
+	INFO(MockS3DescribeObservations(followed));
+	REQUIRE(redirects.size() == 1);
+	CHECK(redirects[0].status == status);
+	CHECK(redirects[0].method == wire_method);
+	CHECK(redirects[0].body_digest == MockS3DigestBody(has_body ? payload : string()));
+	REQUIRE(followed.size() == 1);
+	CHECK(followed[0].status == 200);
+	CHECK(followed[0].method == final_method);
+	CHECK(followed[0].body_digest == MockS3DigestBody(has_body && !drops_body ? payload : string()));
+	for (const auto &header : headers) {
+		CHECK(MockS3HeaderValues(redirects[0], header.first) == vector<string> {header.second});
+		const bool removed = drops_body && header.first != "X-Keep";
+		CHECK(MockS3HeaderValues(followed[0], header.first) ==
+		      (removed ? vector<string> {} : vector<string> {header.second}));
+	}
+}
+
+TEST_CASE("Curl shared redirects drain intermediate bodies before following",
+          "[httpfs][curl][shared-redirect-loop][redirect-drain]") {
+	const string method = GENERATE("GET", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
+	CAPTURE(method);
+	MockS3Server target {MockS3ServerConfig()};
+	MockS3ServerConfig config;
+	config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+	config.auth.stale_status = 307;
+	config.auth.response_headers = {{"Location", target.HTTPPath()}, {"X-Intermediate", "redirect"}};
+	config.auth.truncate_transfer = true;
+	config.http_response.options_body = "unused";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	WithRedirectRequest(method, server.HTTPPath(), {}, params, "payload", [&](BaseRequest &request) {
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		idx_t response_calls = 0;
+		idx_t content_calls = 0;
+		request.response_headers_handler = [&](const HTTPResponse &) {
+			response_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+		request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+			content_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		REQUIRE(response->HasRequestError());
+		CHECK(response->request_error_type == HTTPRequestErrorType::TRANSPORT);
+		CHECK(response_calls == 0);
+		CHECK(content_calls == 0);
+		CHECK(response->body.empty());
+		CHECK(request.bytes_received == 0);
+	});
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].status == 307);
+	CHECK(target.Observations().empty());
+}
+
+TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on direct reuse",
+          "[httpfs][curl][shared-redirect-loop][redirect-credentials]") {
+	enum class Failure { NONE, MALFORMED_LOCATION, CALLBACK_EXCEPTION };
+	const auto explicit_authorization = GENERATE(false, true);
+	const auto failure = GENERATE(Failure::NONE, Failure::MALFORMED_LOCATION, Failure::CALLBACK_EXCEPTION);
+	const bool malformed_redirect = failure == Failure::MALFORMED_LOCATION;
+	CAPTURE(explicit_authorization, failure);
+	MockS3ObjectConfig final_object;
+	final_object.bucket = "final-bucket";
+	MockS3ServerConfig target_config;
+	target_config.extra_objects.push_back(final_object);
+	target_config.auth.bucket_key_ids[target_config.object.bucket] = {"redirect-only"};
+	target_config.auth.stale_status = 307;
+	const auto location =
+	    malformed_redirect ? "http://[invalid-ipv6]/file" : "/" + final_object.bucket + "/" + final_object.key;
+	target_config.auth.response_headers = {{"Location", location}};
+	MockS3Server target(std::move(target_config));
+	MockS3ObjectConfig followup_object;
+	followup_object.bucket = "followup-bucket";
+	MockS3ServerConfig config;
+	config.extra_objects.push_back(followup_object);
+	config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+	config.auth.stale_status = 307;
+	config.auth.response_headers = {{"Location", target.HTTPPath()}};
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	params.bearer_token = "configured-token";
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	optional_ptr<HTTPClient> supplied_client = client.get();
+	HTTPHeaders headers;
+	if (explicit_authorization) {
+		headers.Set("Authorization", "Bearer caller-token");
+	}
+	headers.Set("Proxy-Authorization", "Basic caller-proxy");
+	headers.Set("Cookie", "caller-cookie=1");
+	headers.Set("X-Keep", "caller header");
+	GetRequestInfo request(server.HTTPPath(), headers, params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	unique_ptr<HTTPResponse> response;
+	if (failure == Failure::CALLBACK_EXCEPTION) {
+		request.response_headers_handler = [](const HTTPResponse &) -> HTTPResponseAction {
+			throw IOException("redirect consumer failed");
+		};
+		REQUIRE_THROWS_WITH(http_util.Request(request, client), Catch::Contains("redirect consumer failed"));
+	} else {
+		response = http_util.Request(request, client);
+		REQUIRE(response);
+		if (malformed_redirect) {
+			CHECK(response->HasRequestError());
+			CHECK(response->body.empty());
+			CHECK(request.bytes_received == 0);
+		} else {
+			REQUIRE(response->Success());
+			CHECK(response->body == final_object.data);
+		}
+	}
+	CHECK(client.get() == supplied_client.get());
+	auto redirects = server.Observations();
+	REQUIRE(redirects.size() == 1);
+	CHECK(redirects[0].authorization == (explicit_authorization ? "Bearer caller-token" : "Bearer configured-token"));
+	CHECK(MockS3HeaderValues(redirects[0], "Cookie") == vector<string> {"caller-cookie=1"});
+	CHECK(MockS3HeaderValues(redirects[0], "Proxy-Authorization") == vector<string> {"Basic caller-proxy"});
+	auto followed = target.Observations();
+	REQUIRE(followed.size() == (malformed_redirect ? 1 : 2));
+	CHECK(followed[0].status == 307);
+	if (!malformed_redirect) {
+		CHECK(followed[1].status == 200);
+	}
+	for (const auto &observation : followed) {
+		for (const auto *name : {"Authorization", "Proxy-Authorization", "Cookie"}) {
+			CHECK(MockS3HeaderValues(observation, name).empty());
+		}
+		CHECK(MockS3HeaderValues(observation, "X-Keep") == vector<string> {"caller header"});
+	}
+	const auto followup_url = "http://" + server.Endpoint() + "/" + followup_object.bucket + "/" + followup_object.key;
+	GetRequestInfo followup(followup_url, {}, params);
+	response = http_util.Request(followup, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == followup_object.data);
+	CHECK(client.get() == supplied_client.get());
+	redirects = server.Observations();
+	REQUIRE(redirects.size() == 2);
+	CHECK(redirects[1].authorization == "Bearer configured-token");
+	CHECK(MockS3HeaderValues(redirects[1], "Proxy-Authorization").empty());
+	CHECK(MockS3HeaderValues(redirects[1], "Cookie").empty());
+	for (const auto &header : headers) {
+		CHECK(request.headers.GetHeaderValue(header.first) == header.second);
+	}
+}
+
+TEST_CASE("Curl PUT and PATCH deliver only final headers before streamed or buffered bodies",
+          "[httpfs][curl][put-patch-response-delivery][put-patch-redirect-callbacks]") {
+	const auto use_patch = GENERATE(false, true);
+	const auto stream = GENERATE(false, true);
+	struct Scenario {
+		int32_t status;
+		bool follow_location;
+	};
+	const auto scenario = GENERATE(Scenario {200, true}, Scenario {302, true}, Scenario {303, true},
+	                               Scenario {307, true}, Scenario {307, false});
+	const auto status = scenario.status;
+	CAPTURE(use_patch, stream, status, scenario.follow_location);
+	MockS3ServerConfig config;
+	const bool follows = scenario.follow_location && (status == 303 || status == 307);
+	const auto expected_status = HTTPUtil::ToStatusCode(follows ? 200 : status);
+	const string expected =
+	    expected_status == HTTPStatusCode::OK_200
+	        ? "final response body"
+	        : "<Error><Code>" + config.auth.stale_error_code + "</Code><Message>stale credentials</Message></Error>";
+	MockS3ServerConfig target_config;
+	target_config.object.data = expected;
+	target_config.http_response.object_put_body = expected;
+	MockS3Server target(std::move(target_config));
+	config.http_response.object_put_body = expected;
+	if (status != 200) {
+		config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+		config.auth.stale_status = status;
+		if (status == 302) {
+			config.auth.response_headers = {{"Location", " \t "}};
+		} else {
+			config.auth.response_headers = {{"Location", target.HTTPPath()},
+			                                {follows ? "X-Intermediate" : "X-Original", "redirect"}};
+		}
+	}
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = scenario.follow_location;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "upload payload";
+	PutRequestInfo put(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                   "text/plain");
+	PatchRequestInfo patch(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                       "text/plain");
+	BaseRequest &request = use_patch ? static_cast<BaseRequest &>(patch) : static_cast<BaseRequest &>(put);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == expected_status);
+		CHECK(response.GetHeaderValue("Content-Length") == to_string(expected.size()));
+		CHECK_FALSE(response.HasHeader("X-Intermediate"));
+		if (!scenario.follow_location) {
+			CHECK(response.url == request.url);
+			CHECK(response.GetHeaderValue("Location") == target.HTTPPath());
+			CHECK(response.GetHeaderValue("X-Original") == "redirect");
+		}
+		CHECK(response.body.empty());
+		CHECK(content.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	if (stream) {
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+			CHECK(response_calls == 1);
+			content.append(const_char_ptr_cast(data), size);
+			return HTTPResponseAction::CONTINUE;
+		};
+	}
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	CHECK(response->Success() == (expected_status == HTTPStatusCode::OK_200));
+	CHECK(response->status == expected_status);
+	if (!scenario.follow_location) {
+		CHECK(response->url == request.url);
+	}
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(content == (stream ? expected : string()));
+	CHECK(response->body == (stream ? string() : expected));
+	CHECK(request.bytes_received == expected.size());
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == (use_patch ? "PATCH" : "PUT"));
+	CHECK(observations[0].status == status);
+	CHECK(observations[0].body_digest == MockS3DigestBody(payload));
+	auto followed = target.Observations();
+	REQUIRE(followed.size() == (follows ? 1 : 0));
+	if (follows) {
+		CHECK(followed[0].method == (status == 303 ? "GET" : (use_patch ? "PATCH" : "PUT")));
+		CHECK(followed[0].body_digest == MockS3DigestBody(status == 303 ? string() : payload));
+	}
+}
+
+TEST_CASE("Curl PUT and PATCH redirect connection failures allow direct client reuse",
+          "[httpfs][curl][put-patch-response-delivery][put-patch-redirect-callbacks]") {
+	const auto use_patch = GENERATE(false, true);
+	CAPTURE(use_patch);
+	MockS3ServerConfig config;
+	config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+	config.auth.stale_status = 307;
+	// Port zero is accepted by curl's URL parser but cannot accept a TCP connection.
+	config.auth.response_headers = {{"Location", "http://127.0.0.1:0/redirect-target"}, {"X-Intermediate", "redirect"}};
+	MockS3ObjectConfig followup_object;
+	followup_object.bucket = "followup-bucket";
+	followup_object.data = "get after failed redirect";
+	config.extra_objects.push_back(followup_object);
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	optional_ptr<HTTPClient> supplied_client = client.get();
+	const string payload = "upload before failed redirect";
+	PutRequestInfo put(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                   "text/plain");
+	PatchRequestInfo patch(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                       "text/plain");
+	BaseRequest &request = use_patch ? static_cast<BaseRequest &>(patch) : static_cast<BaseRequest &>(put);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	request.response_headers_handler = [&](const HTTPResponse &) {
+		response_calls++;
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		content_calls++;
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto failed_response = http_util.Request(request, client);
+	CHECK(client.get() == supplied_client.get());
+	REQUIRE(failed_response);
+	REQUIRE(failed_response->HasRequestError());
+	CHECK(failed_response->request_error_type == HTTPRequestErrorType::CONNECT);
+	CHECK_FALSE(failed_response->message.empty());
+	CHECK(response_calls == 0);
+	CHECK(content_calls == 0);
+	CHECK(failed_response->body.empty());
+	CHECK(request.bytes_received == 0);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == (use_patch ? "PATCH" : "PUT"));
+	CHECK(observations[0].status == 307);
+	CHECK(observations[0].body_digest == MockS3DigestBody(payload));
+
+	const auto followup_url = "http://" + server.Endpoint() + "/" + followup_object.bucket + "/" + followup_object.key;
+	GetRequestInfo followup(followup_url, {}, params);
+	auto response = http_util.Request(followup, client);
+	CHECK(client.get() == supplied_client.get());
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->body == followup_object.data);
+	CHECK(followup.bytes_received == followup_object.data.size());
+	CHECK(response_calls == 0);
+	CHECK(content_calls == 0);
+	REQUIRE(failed_response->HasRequestError());
+	CHECK(failed_response->request_error_type == HTTPRequestErrorType::CONNECT);
+	observations = server.Observations();
+	REQUIRE(observations.size() == 2);
+	CHECK(observations[1].method == "GET");
+	CHECK(observations[1].target == followup.path);
+	CHECK(observations[1].status == 200);
+	CHECK(observations[1].body_size == 0);
+}
+
+TEST_CASE("Curl PUT and PATCH follow curl's informational Location handling",
+          "[httpfs][curl][put-patch-informational-location]") {
+	const auto use_patch = GENERATE(false, true);
+	const auto final_status = 302;
+	CAPTURE(use_patch);
+	const auto version = curl_version_info(CURLVERSION_NOW);
+	const bool follows = version && version->version_num >= CURL_VERSION_BITS(8, 17, 0);
+	const auto expected_status = HTTPUtil::ToStatusCode(final_status);
+	const string expected = follows ? "terminal upload response" : "abc";
+	MockS3ServerConfig target_config;
+	target_config.upload.object_put.status = final_status;
+	target_config.http_response.object_put_body = "terminal upload response";
+	MockS3Server target(std::move(target_config));
+	MockS3ServerConfig config;
+	// Curl 8.17 and newer retain this Location for the 302, older versions ignore it.
+	config.http_response.early_hints_location = target.HTTPPath();
+	config.upload.object_put.status = 302;
+	config.upload.object_put.etag = MockS3ETagBehavior::OMIT;
+	config.http_response.object_put_body = "abc";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	const string payload = "redirected upload";
+	PutRequestInfo put(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                   "text/plain");
+	PatchRequestInfo patch(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                       "text/plain");
+	BaseRequest &request = use_patch ? static_cast<BaseRequest &>(patch) : static_cast<BaseRequest &>(put);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == expected_status);
+		CHECK(response.GetHeaderValue("Content-Length") == to_string(expected.size()));
+		CHECK(response.HasHeader("ETag") == follows);
+		CHECK_FALSE(response.HasHeader("Location"));
+		CHECK(response.body.empty());
+		CHECK(content.empty());
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+		CHECK(response_calls == 1);
+		content.append(const_char_ptr_cast(data), size);
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->Success());
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == expected_status);
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK_FALSE(response->HasHeader("Location"));
+	CHECK(response->GetHeaderValue("Content-Length") == to_string(expected.size()));
+	CHECK(response->HasHeader("ETag") == follows);
+	CHECK(content == expected);
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == expected.size());
+	auto observations = server.Observations();
+	auto followed = target.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	INFO(MockS3DescribeObservations(followed));
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == (use_patch ? "PATCH" : "PUT"));
+	CHECK(observations[0].status == 302);
+	CHECK(observations[0].body_digest == MockS3DigestBody(payload));
+	REQUIRE(followed.size() == (follows ? 1 : 0));
+	if (follows) {
+		CHECK(followed[0].method == (use_patch ? "PATCH" : "PUT"));
+		CHECK(followed[0].status == final_status);
+		CHECK(followed[0].body_digest == MockS3DigestBody(payload));
+	}
+}
+
+TEST_CASE("Curl PUT and PATCH consumer stops and exceptions allow direct client reuse",
+          "[httpfs][curl][put-patch-response-delivery]") {
+	const auto use_patch = GENERATE(false, true);
+	const auto stop_in_body = GENERATE(false, true);
+	const auto throw_in_callback = GENERATE(false, true);
+	CAPTURE(use_patch, stop_in_body, throw_in_callback);
+	MockS3ServerConfig config;
+	config.upload.object_put.status = 503;
+	config.http_response.object_put_body = "retryable upload response";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 1;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string payload = "upload before consumer stop";
+	PutRequestInfo put(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                   "text/plain");
+	PatchRequestInfo patch(server.HTTPPath(), {}, params, const_data_ptr_cast(payload.data()), payload.size(),
+	                       "text/plain");
+	BaseRequest &request = use_patch ? static_cast<BaseRequest &>(patch) : static_cast<BaseRequest &>(put);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	auto stop = [&]() -> HTTPResponseAction {
+		if (throw_in_callback) {
+			throw IOException("upload consumer callback failed");
+		}
+		return HTTPResponseAction::STOP;
+	};
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPStatusCode::ServiceUnavailable_503);
+		CHECK(response.body.empty());
+		return stop_in_body ? HTTPResponseAction::CONTINUE : stop();
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		CHECK(response_calls == 1);
+		content_calls++;
+		return stop();
+	};
+	if (throw_in_callback) {
+		REQUIRE_THROWS_WITH(http_util.Request(request, client), Catch::Contains("upload consumer callback failed"));
+	} else {
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::ServiceUnavailable_503);
+		CHECK(callback_response.get() == response.get());
+		CHECK(response->body.empty());
+	}
+	CHECK(response_calls == 1);
+	CHECK(content_calls == (stop_in_body ? 1 : 0));
+	CHECK(server.Observations().size() == 1);
+	GetRequestInfo followup(server.HTTPPath(), {}, params);
+	auto response = http_util.Request(followup, client);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == server.ObjectData());
+	CHECK(response_calls == 1);
+	CHECK(content_calls == (stop_in_body ? 1 : 0));
+	CHECK(server.Observations().size() == 2);
+}
+
+TEST_CASE("Curl shared redirects deliver the terminal response after twenty follows",
+          "[httpfs][curl][shared-redirect-loop][redirect-limit]") {
+	const string method = GENERATE("GET", "HEAD", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
+	CAPTURE(method);
+	MockS3ServerConfig config;
+	config.auth.bucket_key_ids[config.object.bucket] = {"redirect-only"};
+	config.auth.stale_status = 307;
+	config.auth.response_headers = {{"Location", "/" + config.object.bucket + "/" + config.object.key}};
+	config.http_response.options_body = "unused";
+	const auto expected = method == "HEAD" ? string()
+	                                       : "<Error><Code>" + config.auth.stale_error_code +
+	                                             "</Code><Message>stale credentials</Message></Error>";
+	MockS3Server server(std::move(config));
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	const string payload = "redirected upload";
+	const bool has_body = method == "POST" || method == "GET-with-body" || method == "PUT" || method == "PATCH";
+	WithRedirectRequest(method, server.HTTPPath(), {}, params, payload, [&](BaseRequest &request) {
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		idx_t response_calls = 0;
+		optional_ptr<const HTTPResponse> callback_response;
+		string content;
+		request.response_headers_handler = [&](const HTTPResponse &response) {
+			response_calls++;
+			callback_response = &response;
+			CHECK(response.status == HTTPStatusCode::TemporaryRedirect_307);
+			CHECK(response.url == request.url);
+			CHECK(response.HasHeader("Location"));
+			CHECK(response.body.empty());
+			CHECK(content.empty());
+			return HTTPResponseAction::CONTINUE;
+		};
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+			CHECK(response_calls == 1);
+			content.append(const_char_ptr_cast(data), size);
+			return HTTPResponseAction::CONTINUE;
+		};
+		auto response = http_util.Request(request);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::TemporaryRedirect_307);
+		CHECK(response_calls == 1);
+		CHECK(callback_response.get() == response.get());
+		CHECK(content == expected);
+		CHECK(response->body.empty());
+		CHECK(request.bytes_received == expected.size());
+	});
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 21);
+	for (const auto &observation : observations) {
+		CHECK(observation.method == (method == "GET-with-body" ? "GET" : method));
+		CHECK(observation.status == 307);
+		CHECK(observation.body_digest == MockS3DigestBody(has_body ? payload : string()));
+	}
+}
+
+TEST_CASE("HTTPFS dispatch enforces provider response callback capabilities", "[httpfs][unsupported-callbacks]") {
 	const auto use_curl = GENERATE(false, true);
 	const auto headers_only = GENERATE(false, true);
 	const auto direct = GENERATE(false, true);
@@ -704,7 +2107,21 @@ TEST_CASE("HTTPFS rejects unsupported response callbacks before sending", "[http
 	HTTPFSCurlUtil curl_util;
 	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
 	MockS3ServerConfig config;
+	config.object.data = "get response";
+	config.http_response.object_put_body = "upload response";
+	config.http_response.object_delete_body = "delete response";
 	config.http_response.options_body = "options body";
+	const string post_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	                         "<InitiateMultipartUploadResult><UploadId>" +
+	                         config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
+	const vector<string> expected_bodies = {"",
+	                                        post_body,
+	                                        config.http_response.object_put_body,
+	                                        config.http_response.object_put_body,
+	                                        config.http_response.object_delete_body,
+	                                        config.http_response.options_body,
+	                                        config.object.data};
+	const auto &expected_body = expected_bodies[method];
 	MockS3Server server(std::move(config));
 	HTTPFSParams params(http_util);
 	params.retries = 2;
@@ -729,36 +2146,70 @@ TEST_CASE("HTTPFS rejects unsupported response callbacks before sending", "[http
 	auto send = [&]() {
 		return direct ? client->Request(request) : http_util.Request(request, client);
 	};
-	// Prove this method reaches a working route before testing callback rejection.
-	REQUIRE(send()->Success());
+	// Prove this method reaches a working route before testing callback support.
+	auto buffered = send();
+	REQUIRE(buffered);
+	REQUIRE(buffered->Success());
+	REQUIRE(buffered->status == HTTPStatusCode::OK_200);
+	REQUIRE(buffered->body == expected_body);
 	REQUIRE(server.Observations().size() == 1);
 	const string wire_method = method == 6 ? "GET" : HTTPFSUtil::GetRequestMethod(request.type);
 	CHECK(server.Observations()[0].method == wire_method);
 	params.state->Reset();
 	idx_t callback_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
 	if (headers_only) {
-		request.response_headers_handler = [&](const HTTPResponse &) {
+		request.response_headers_handler = [&](const HTTPResponse &response) {
 			callback_calls++;
+			callback_response = &response;
+			CHECK(response.status == HTTPStatusCode::OK_200);
+			CHECK(response.body.empty());
 			return HTTPResponseAction::CONTINUE;
 		};
 	} else {
-		request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
 			callback_calls++;
+			content.append(const_char_ptr_cast(data), size);
 			return HTTPResponseAction::CONTINUE;
 		};
 	}
-	CHECK_THROWS_MATCHES(
-	    send(), std::exception,
-	    ExceptionMatches(ExceptionType::NOT_IMPLEMENTED,
-	                     Catch::Equals("HTTPFS response callbacks are not supported for " +
-	                                   string(HTTPFSUtil::GetRequestMethod(request.type)) + " requests")));
-	CHECK(server.Observations().size() == 1);
-	CHECK(callback_calls == 0);
-	CHECK(params.state->GetCounters().IsEmpty());
+	if (use_curl) {
+		auto response = send();
+		REQUIRE(response);
+		REQUIRE(response->Success());
+		CHECK(response->status == HTTPStatusCode::OK_200);
+		CHECK(response->body == (headers_only ? expected_body : string()));
+		CHECK(content == (headers_only ? string() : expected_body));
+		if (headers_only) {
+			CHECK(callback_calls == 1);
+			CHECK(callback_response.get() == response.get());
+		} else {
+			CHECK((callback_calls > 0) == (method != 0));
+		}
+		CHECK(server.Observations().size() == 2);
+		CHECK(server.Observations().back().method == wire_method);
+		CHECK_FALSE(params.state->GetCounters().IsEmpty());
+		CHECK(params.state->GetCounters().total_bytes_received == expected_body.size());
+	} else {
+		CHECK_THROWS_MATCHES(
+		    send(), std::exception,
+		    ExceptionMatches(ExceptionType::NOT_IMPLEMENTED,
+		                     Catch::Equals("HTTPFS response callbacks are not supported for " +
+		                                   string(HTTPFSUtil::GetRequestMethod(request.type)) + " requests")));
+		CHECK(server.Observations().size() == 1);
+		CHECK(callback_calls == 0);
+		CHECK(params.state->GetCounters().IsEmpty());
+	}
+	const auto delivered_calls = callback_calls;
 	request.response_headers_handler = nullptr;
 	request.response_content_handler = nullptr;
-	REQUIRE(send()->Success());
-	CHECK(server.Observations().size() == 2);
+	auto followup = send();
+	REQUIRE(followup);
+	REQUIRE(followup->Success());
+	CHECK(followup->body == expected_body);
+	CHECK(callback_calls == delivered_calls);
+	CHECK(server.Observations().size() == (use_curl ? 3 : 2));
 	CHECK(server.Observations().back().method == wire_method);
 }
 
@@ -918,7 +2369,7 @@ TEST_CASE("Curl GET trailers exclude followed intermediate responses", "[httpfs]
 TEST_CASE("Curl buffered OPTIONS retains trailers", "[httpfs][curl][response-trailers]") {
 	MockS3ServerConfig config;
 	config.http_response.options_body = "options body";
-	config.http_response.options_trailers = {{"X-Trailer-Only", "trailer"}};
+	config.http_response.response_trailers = {{"X-Trailer-Only", "trailer"}};
 	MockS3Server server(std::move(config));
 	HTTPFSCurlUtil http_util;
 	HTTPFSParams params(http_util);
@@ -1012,6 +2463,8 @@ TEST_CASE("Curl pooled bodyless requests do not inherit upload state", "[httpfs]
 		for (bool use_delete : {false, true}) {
 			CAPTURE(put_first, use_delete);
 			MockS3ServerConfig config;
+			const string put_response_body = "put response";
+			config.http_response.object_put_body = put_response_body;
 			config.http_response.options_body = "options response";
 			MockS3Server server(std::move(config));
 			DuckDB db(nullptr);
@@ -1049,6 +2502,19 @@ TEST_CASE("Curl pooled bodyless requests do not inherit upload state", "[httpfs]
 			for (const auto *header : {"Transfer-Encoding", "Content-Type", "Expect"}) {
 				REQUIRE(MockS3HeaderValues(observations[1], header).empty());
 			}
+			const string followup_body = "followup upload";
+			PutRequestInfo followup(server.HTTPPath(), {}, params, const_data_ptr_cast(followup_body.data()),
+			                        followup_body.size(), "application/octet-stream");
+			auto followup_response = session.Request(followup);
+			REQUIRE(followup_response);
+			REQUIRE(followup_response->Success());
+			REQUIRE(followup_response->body == put_response_body);
+			observations = server.Observations();
+			REQUIRE(observations.size() == 3);
+			REQUIRE(observations[2].remote_port == observations[0].remote_port);
+			REQUIRE(observations[2].method == "PUT");
+			REQUIRE(observations[2].status == 200);
+			REQUIRE(observations[2].body_size == followup_body.size());
 			HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 		}
 	}
