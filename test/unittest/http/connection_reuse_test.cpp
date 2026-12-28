@@ -11,9 +11,206 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/http/http_transport_manager.hpp"
 
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 namespace duckdb {
 
 namespace {
+
+namespace httplib = duckdb_httplib_openssl;
+
+enum class ClosingRedirectFraming : uint8_t {
+	CONTENT_LENGTH,
+	HTTP_1_0,
+	CLOSE_DELIMITED,
+	CHUNKED,
+	INVALID_LENGTH,
+	HTTP_1_0_TRUNCATED_KEEP_ALIVE
+};
+
+class ClosingRedirectServer {
+public:
+	ClosingRedirectServer(int32_t status, ClosingRedirectFraming framing, bool withhold_body = true,
+	                      bool redirect_to_self = false,
+	                      const std::function<string(const string &)> &location_factory = {}) {
+		const string body = "redirect body";
+		const bool truncated_keep_alive = framing == ClosingRedirectFraming::HTTP_1_0_TRUNCATED_KEEP_ALIVE;
+		const string wire_body = truncated_keep_alive                         ? "short"
+		                         : framing == ClosingRedirectFraming::CHUNKED ? "d\r\n" + body + "\r\n0\r\n\r\n"
+		                                                                      : body;
+		// The destination must run while the redirect body provider is blocked.
+		server.new_task_queue = [] {
+			return new httplib::ThreadPool(2);
+		};
+		// Replace httplib's normalized framing to exercise the exact response seen by curl.
+		server.set_header_writer([=](httplib::Stream &stream, httplib::Headers &headers) {
+			if (headers.find("X-Intermediate") == headers.end()) {
+				return httplib::detail::write_headers(stream, headers);
+			}
+			auto &buffer = static_cast<httplib::detail::BufferStream &>(stream);
+			buffer = httplib::detail::BufferStream();
+			string response =
+			    framing == ClosingRedirectFraming::HTTP_1_0 || truncated_keep_alive ? "HTTP/1.0 " : "HTTP/1.1 ";
+			response += to_string(status) + " Redirect\r\nLocation: ";
+			response += location + "\r\n";
+			response += "X-Intermediate: redirect\r\n";
+			if (truncated_keep_alive) {
+				response += "Connection: keep-alive extra\r\n";
+			} else if (framing != ClosingRedirectFraming::HTTP_1_0 &&
+			           framing != ClosingRedirectFraming::CLOSE_DELIMITED) {
+				response += "Connection: close\r\n";
+			}
+			if (framing == ClosingRedirectFraming::CHUNKED) {
+				response += "Transfer-Encoding: chunked\r\n";
+			} else if (framing == ClosingRedirectFraming::INVALID_LENGTH) {
+				response += "Content-Length: invalid\r\n";
+			} else if (framing != ClosingRedirectFraming::CLOSE_DELIMITED) {
+				response += "Content-Length: " + to_string(body.size()) + "\r\n";
+			}
+			response += "\r\n";
+			return stream.write(response.data(), response.size());
+		});
+		auto redirect = [=](const httplib::Request &request, httplib::Response &response) {
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				redirect_requests++;
+				redirect_method = request.method;
+				redirect_body = request.body;
+			}
+			response.status = status;
+			response.set_header("X-Intermediate", "redirect");
+			response.set_header("Connection", "close");
+			response.set_content_provider(
+			    wire_body.size(), "text/plain", [=](size_t offset, size_t length, httplib::DataSink &sink) {
+				    {
+					    std::unique_lock<std::mutex> guard(lock);
+					    // The destination releases the body, timeout disconnects a client that waits for it.
+					    bool released = true;
+					    if (withhold_body) {
+						    released = destination_reached.wait_for(guard, std::chrono::seconds(5),
+						                                            [this] { return destination_seen || stopping; });
+					    }
+					    body_released = true;
+					    if (!released || stopping) {
+						    return false;
+					    }
+				    }
+				    return sink.write(wire_body.data() + offset, length);
+			    });
+		};
+		server.Get("/redirect", redirect);
+		server.Post("/redirect", redirect);
+		server.Put("/redirect", redirect);
+		auto destination = [this](const httplib::Request &request, httplib::Response &response) {
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				destination_target = request.target;
+				destination_method = request.method;
+				destination_body = request.body;
+				destination_seen = true;
+				destination_before_body = !body_released;
+			}
+			destination_reached.notify_all();
+			response.set_content("destination body", "text/plain");
+		};
+		server.Get("/destination", destination);
+		server.Post("/destination", destination);
+		server.Put("/destination", destination);
+		const auto port = server.bind_to_any_port("127.0.0.1");
+		if (port <= 0) {
+			throw IOException("Failed to bind closing redirect test server");
+		}
+		url = StringUtil::Format("http://127.0.0.1:%d/redirect", port);
+		destination_url = StringUtil::Format("http://127.0.0.1:%d/destination", port);
+		location =
+		    location_factory ? location_factory(destination_url) : (redirect_to_self ? "/redirect" : "/destination");
+		server_thread = std::thread([this] { server.listen_after_bind(); });
+		server.wait_until_ready();
+	}
+
+	~ClosingRedirectServer() {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			stopping = true;
+		}
+		destination_reached.notify_all();
+		server.stop();
+		server_thread.join();
+	}
+
+	const string &URL() const {
+		return url;
+	}
+
+	const string &DestinationURL() const {
+		return destination_url;
+	}
+
+	string DestinationTarget() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_target;
+	}
+
+	string RedirectMethod() {
+		std::lock_guard<std::mutex> guard(lock);
+		return redirect_method;
+	}
+
+	string RedirectBody() {
+		std::lock_guard<std::mutex> guard(lock);
+		return redirect_body;
+	}
+
+	string DestinationMethod() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_method;
+	}
+
+	string DestinationBody() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_body;
+	}
+
+	bool DestinationBeforeBody() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_seen && destination_before_body;
+	}
+
+	bool DestinationSeen() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_seen;
+	}
+
+	idx_t RedirectRequests() {
+		std::lock_guard<std::mutex> guard(lock);
+		return redirect_requests;
+	}
+
+private:
+	httplib::Server server;
+	std::thread server_thread;
+	string url;
+	string destination_url;
+	string location;
+	string destination_target;
+	string redirect_method;
+	string redirect_body;
+	string destination_method;
+	string destination_body;
+	std::mutex lock;
+	std::condition_variable destination_reached;
+	bool destination_seen = false;
+	bool destination_before_body = false;
+	bool body_released = false;
+	bool stopping = false;
+	idx_t redirect_requests = 0;
+};
 
 static void WithRedirectRequest(const string &method, const string &url, const HTTPHeaders &headers,
                                 HTTPFSParams &params, const string &payload,
@@ -1618,6 +1815,261 @@ TEST_CASE("Curl shared redirects drain intermediate bodies before following",
 	REQUIRE(observations.size() == 1);
 	CHECK(observations[0].status == 307);
 	CHECK(target.Observations().empty());
+}
+
+TEST_CASE("Curl closing redirects reach the destination before the intermediate body",
+          "[httpfs][curl][shared-redirect-loop][redirect-close-body]") {
+	const auto status = GENERATE(302, 307);
+	const auto framing = GENERATE(ClosingRedirectFraming::CONTENT_LENGTH, ClosingRedirectFraming::HTTP_1_0,
+	                              ClosingRedirectFraming::CLOSE_DELIMITED, ClosingRedirectFraming::CHUNKED);
+	const bool native_follow = GENERATE(true, false);
+	CAPTURE(status, framing, native_follow);
+	ClosingRedirectServer server(status, framing);
+	string content;
+	if (native_follow) {
+		CURLHandle curl(false);
+		curl.SetOption(CURLOPT_URL, server.URL().c_str());
+		curl.SetOption(CURLOPT_FOLLOWLOCATION, 1L);
+		curl.SetOption(CURLOPT_TIMEOUT, 10L);
+		curl.SetOption(CURLOPT_NOSIGNAL, 1L);
+		curl.SetOption(
+		    CURLOPT_WRITEFUNCTION, +[](char *data, size_t size, size_t count, void *context) -> size_t {
+			    static_cast<string *>(context)->append(data, size * count);
+			    return size * count;
+		    });
+		curl.SetOption(CURLOPT_WRITEDATA, &content);
+		CHECK(curl.Execute() == CURLE_OK);
+		CHECK(curl.GetResponseCode() == 200);
+	} else {
+		HTTPFSCurlUtil http_util;
+		HTTPFSParams params(http_util);
+		params.retries = 0;
+		params.timeout = 10;
+		params.follow_location = true;
+		GetRequestInfo request(server.URL(), HTTPHeaders(), params);
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		idx_t response_calls = 0;
+		request.response_headers_handler = [&](const HTTPResponse &response) {
+			response_calls++;
+			CHECK(response.status == HTTPStatusCode::OK_200);
+			CHECK_FALSE(response.HasHeader("X-Intermediate"));
+			CHECK(content.empty());
+			return HTTPResponseAction::CONTINUE;
+		};
+		request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+			CHECK(response_calls == 1);
+			content.append(const_char_ptr_cast(data), size);
+			return HTTPResponseAction::CONTINUE;
+		};
+		auto response = http_util.Request(request);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::OK_200);
+		CHECK(response_calls == 1);
+		CHECK(response->body.empty());
+		CHECK(request.bytes_received == string("destination body").size());
+	}
+	CHECK(content == "destination body");
+	CHECK(server.RedirectRequests() == 1);
+	CHECK(server.DestinationBeforeBody());
+}
+
+TEST_CASE("Curl HTTP 1.0 keep-alive redirects fail on truncated bodies before following",
+          "[httpfs][curl][shared-redirect-loop][redirect-keep-alive-drain]") {
+	const auto status = GENERATE(302, 307);
+	const bool native_follow = GENERATE(true, false);
+	CAPTURE(status, native_follow);
+	ClosingRedirectServer server(status, ClosingRedirectFraming::HTTP_1_0_TRUNCATED_KEEP_ALIVE, false);
+	if (native_follow) {
+		CURLHandle curl(false);
+		curl.SetOption(CURLOPT_URL, server.URL().c_str());
+		curl.SetOption(CURLOPT_FOLLOWLOCATION, 1L);
+		curl.SetOption(CURLOPT_TIMEOUT, 10L);
+		curl.SetOption(CURLOPT_NOSIGNAL, 1L);
+		curl.SetOption(
+		    CURLOPT_WRITEFUNCTION, +[](char *, size_t size, size_t count, void *) -> size_t { return size * count; });
+		CHECK(curl.Execute() == CURLE_PARTIAL_FILE);
+		CHECK(curl.GetResponseCode() == status);
+	} else {
+		HTTPFSCurlUtil http_util;
+		HTTPFSParams params(http_util);
+		params.retries = 0;
+		params.timeout = 10;
+		params.follow_location = true;
+		GetRequestInfo request(server.URL(), HTTPHeaders(), params);
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		idx_t response_calls = 0;
+		idx_t content_calls = 0;
+		request.response_headers_handler = [&](const HTTPResponse &) {
+			response_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+		request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+			content_calls++;
+			return HTTPResponseAction::CONTINUE;
+		};
+		auto response = http_util.Request(request);
+		REQUIRE(response);
+		CHECK(response->HasRequestError());
+		CHECK(response->request_error_type == HTTPRequestErrorType::TRANSPORT);
+		CHECK_FALSE(response->message.empty());
+		CHECK(response_calls == 0);
+		CHECK(content_calls == 0);
+		CHECK(response->body.empty());
+	}
+	CHECK(server.RedirectRequests() == 1);
+	CHECK_FALSE(server.DestinationSeen());
+}
+
+TEST_CASE("Curl closing upload redirects preserve or drop the body before the intermediate body arrives",
+          "[httpfs][curl][shared-redirect-loop][redirect-close-upload]") {
+	const auto status = GENERATE(307, 302);
+	const string method = status == 307 ? "PUT" : "POST";
+	const string payload = "small upload payload";
+	CAPTURE(status, method);
+	ClosingRedirectServer server(status, ClosingRedirectFraming::CONTENT_LENGTH);
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 10;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, server.URL());
+	WithRedirectRequest(method, server.URL(), {}, params, payload, [&](BaseRequest &request) {
+		request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::OK_200);
+		CHECK(response->body == "destination body");
+		CHECK_FALSE(response->HasHeader("X-Intermediate"));
+	});
+	CHECK(server.RedirectRequests() == 1);
+	CHECK(server.RedirectMethod() == method);
+	CHECK(server.RedirectBody() == payload);
+	CHECK(server.DestinationBeforeBody());
+	CHECK(server.DestinationMethod() == (status == 307 ? "PUT" : "GET"));
+	CHECK(server.DestinationBody() == (status == 307 ? payload : string()));
+
+	GetRequestInfo followup(server.DestinationURL(), HTTPHeaders(), params);
+	auto response = http_util.Request(followup, client);
+	REQUIRE(response);
+	CHECK(response->Success());
+	CHECK(response->body == "destination body");
+	CHECK(server.DestinationMethod() == "GET");
+	CHECK(server.DestinationBody().empty());
+}
+
+TEST_CASE("Curl closing redirects resolve absolute Location targets and remain reusable",
+          "[httpfs][curl][shared-redirect-loop][redirect-close-target]") {
+	const bool malformed = GENERATE(false, true);
+	CAPTURE(malformed);
+	ClosingRedirectServer server(
+	    302, ClosingRedirectFraming::CONTENT_LENGTH, true, false, [=](const string &destination_url) {
+		    return malformed ? "http://[invalid-ipv6]/destination" : destination_url + "?versionId=a%2fb%20c%25 d";
+	    });
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 10;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, server.URL());
+	optional_ptr<HTTPClient> supplied_client = client.get();
+	GetRequestInfo request(server.URL(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = http_util.Request(request, client);
+	REQUIRE(response);
+	CHECK(server.RedirectRequests() == 1);
+	if (malformed) {
+		CHECK(response->HasRequestError());
+		CHECK_FALSE(response->message.empty());
+		CHECK(response->body.empty());
+		CHECK(request.bytes_received == 0);
+		CHECK_FALSE(server.DestinationSeen());
+	} else {
+		CHECK_FALSE(response->HasRequestError());
+		CHECK(response->status == HTTPStatusCode::OK_200);
+		CHECK(response->body == "destination body");
+		CHECK(server.DestinationBeforeBody());
+		const auto target = server.DestinationTarget();
+		CHECK(
+		    (target == "/destination?versionId=a%2Fb%20c%25%20d" || target == "/destination?versionId=a%2Fb%20c%25+d"));
+	}
+	CHECK(client.get() == supplied_client.get());
+	GetRequestInfo followup(server.DestinationURL(), HTTPHeaders(), params);
+	response = http_util.Request(followup, client);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == HTTPStatusCode::OK_200);
+	CHECK(response->body == "destination body");
+	CHECK(server.DestinationTarget() == "/destination");
+	CHECK(client.get() == supplied_client.get());
+}
+
+TEST_CASE("Curl closing terminal redirects retain their complete bodies",
+          "[httpfs][curl][shared-redirect-loop][redirect-close-terminal]") {
+	const auto status = GENERATE(302, 307);
+	const auto framing = GENERATE(ClosingRedirectFraming::CONTENT_LENGTH, ClosingRedirectFraming::HTTP_1_0,
+	                              ClosingRedirectFraming::CLOSE_DELIMITED, ClosingRedirectFraming::CHUNKED);
+	const bool follow = GENERATE(false, true);
+	CAPTURE(status, framing, follow);
+	ClosingRedirectServer server(status, framing, false, true);
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 10;
+	params.follow_location = follow;
+	GetRequestInfo request(server.URL(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		CHECK(response.status == static_cast<HTTPStatusCode>(status));
+		CHECK(response.HasHeader("Location"));
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK_FALSE(response->HasRequestError());
+	CHECK(response->status == static_cast<HTTPStatusCode>(status));
+	CHECK(response_calls == 1);
+	CHECK(response->body == "redirect body");
+	CHECK(request.bytes_received == response->body.size());
+	CHECK(server.RedirectRequests() == (follow ? 21 : 1));
+	CHECK_FALSE(server.DestinationSeen());
+}
+
+TEST_CASE("Curl closing redirects do not bypass malformed Content-Length",
+          "[httpfs][curl][shared-redirect-loop][redirect-close-framing]") {
+	const auto status = GENERATE(302, 307);
+	CAPTURE(status);
+	ClosingRedirectServer server(status, ClosingRedirectFraming::INVALID_LENGTH);
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 10;
+	params.follow_location = true;
+	GetRequestInfo request(server.URL(), HTTPHeaders(), params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	request.response_headers_handler = [&](const HTTPResponse &) {
+		response_calls++;
+		return HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t, idx_t) {
+		content_calls++;
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK(response->HasRequestError());
+	CHECK_FALSE(response->message.empty());
+	CHECK(response_calls == 0);
+	CHECK(content_calls == 0);
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == 0);
+	CHECK(server.RedirectRequests() == 1);
+	CHECK_FALSE(server.DestinationSeen());
 }
 
 TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on direct reuse",

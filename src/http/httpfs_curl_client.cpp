@@ -255,6 +255,30 @@ static CURLcode ParseRedirectURL(CURLURLHandle &url, const char *redirect_url) {
 	return CURLE_OK;
 }
 
+static bool TryReadCurlHeaderToken(CURL *curl, const char *name, const char *token, bool &found) {
+	found = false;
+	for (idx_t index = 0;; index++) {
+		curl_header *header = nullptr;
+		const auto result = curl_easy_header(curl, name, index, CURLH_HEADER, -1, &header);
+		if (result == CURLHE_MISSING && index == 0) {
+			return true;
+		}
+		if (result != CURLHE_OK || !header || !header->value) {
+			return false;
+		}
+		for (const auto &value : StringUtil::Split(header->value, ',')) {
+			const auto first = value.find_first_not_of(" \t");
+			if (first != string::npos) {
+				const auto last = value.find_last_not_of(" \t");
+				found = found || StringUtil::CIEquals(value.substr(first, last - first + 1), token);
+			}
+		}
+		if (index + 1 == header->amount) {
+			return true;
+		}
+	}
+}
+
 struct CURLGlobalState {
 	annotated_mutex lock;
 	idx_t client_count DUCKDB_GUARDED_BY(lock) = 0;
@@ -369,7 +393,9 @@ private:
 			//! Matches curl's Location handling since 8.17.
 			HAVE_INFORMATIONAL_LOCATION,
 			//! Drain this intermediate response without publishing it to core.
-			DISCARD_RESPONSE
+			DISCARD_RESPONSE,
+			//! The closing header callback aborted an intermediate response on a closing connection.
+			STOPPED_EARLY
 		};
 
 	public:
@@ -406,8 +432,39 @@ private:
 			redirect_state = suppress ? RedirectState::CHECK_RESPONSE : RedirectState::DISABLED;
 		}
 
-		bool ShouldFollowRedirect() const {
-			return redirect_state == RedirectState::DISCARD_RESPONSE;
+		bool ShouldFollowRedirect(CURLcode result) const {
+			return !parsing_error && ((result == CURLE_OK && redirect_state == RedirectState::DISCARD_RESPONSE) ||
+			                          (result == CURLE_WRITE_ERROR && redirect_state == RedirectState::STOPPED_EARLY));
+		}
+
+		bool ResolveRedirectURL(CURLURLHandle &url, CURLcode &result) {
+			if (redirect_state != RedirectState::STOPPED_EARLY) {
+				char *redirect_url = nullptr;
+				if (curl_easy_getinfo(*client.curl, CURLINFO_REDIRECT_URL, &redirect_url) != CURLE_OK ||
+				    !redirect_url) {
+					return false;
+				}
+				result = ParseRedirectURL(url, redirect_url);
+				return result == CURLE_OK;
+			}
+
+			// Header aborts leave REDIRECT_URL unset. Resolve curl's retained Location against the effective URL.
+			curl_header *header = nullptr;
+			if (curl_easy_header(*client.curl, "Location", 0, CURLH_HEADER, -1, &header) != CURLHE_OK || !header ||
+			    !header->value || !header->value[0] || header->amount != 1) {
+				return false;
+			}
+			const string location = header->value;
+			char *effective_url = nullptr;
+			if (curl_easy_getinfo(*client.curl, CURLINFO_EFFECTIVE_URL, &effective_url) != CURLE_OK || !effective_url) {
+				return false;
+			}
+			// Keep lookup failures as transfer errors, never turn an aborted 3xx into terminal success.
+			result = ParseRedirectURL(url, effective_url);
+			if (result == CURLE_OK) {
+				result = ParseRedirectURL(url, location.c_str());
+			}
+			return result == CURLE_OK;
 		}
 
 		unique_ptr<HTTPResponse> Finish(CURLcode result) {
@@ -446,6 +503,10 @@ private:
 				const auto total_size = RequestHeaderCallback(contents, size, nmemb, static_cast<void *>(&headers));
 				if (total_size != 0 && initial_end && state.delivery_state == DeliveryState::AWAITING_HEADERS) {
 					state.UpdateRedirectState();
+					if (state.CanStopRedirectEarly()) {
+						state.redirect_state = RedirectState::STOPPED_EARLY;
+						return 0;
+					}
 					if (state.redirect_state != RedirectState::DISCARD_RESPONSE && state.CanDeliverHeadersEarly()) {
 						state.StartResponse();
 					}
@@ -527,6 +588,61 @@ private:
 			// Curl may handle other responses internally, so wait for content or successful completion.
 			auto status = client.curl->GetResponseCode();
 			return status >= 200 && status < 300;
+		}
+
+		// A conservative HTTP/1.x subset, curl does not expose its native connection-close flag.
+		bool CanStopRedirectEarly() {
+			if (redirect_state != RedirectState::DISCARD_RESPONSE || request.type == RequestType::HEAD_REQUEST ||
+			    header_collection.empty() || !header_collection.back().InitialHeadersComplete()) {
+				return false;
+			}
+			long version = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
+			curl_off_t content_length = 0;
+			if (curl_easy_getinfo(*client.curl, CURLINFO_HTTP_VERSION, &version) != CURLE_OK ||
+			    (version != CURL_HTTP_VERSION_1_0 && version != CURL_HTTP_VERSION_1_1) ||
+			    curl_easy_getinfo(*client.curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &content_length) != CURLE_OK ||
+			    content_length == 0) {
+				return false;
+			}
+			// Curl accounts for the final blank line after this callback. Leave large headers to that native check.
+			// This is an optimization cap, not a response acceptance limit or a public curl guarantee.
+			long header_size = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
+			if (curl_easy_getinfo(*client.curl, CURLINFO_HEADER_SIZE, &header_size) != CURLE_OK || header_size < 0 ||
+			    header_size >= 64 * 1024) {
+				return false;
+			}
+
+			curl_header *header = nullptr;
+			// Proxy connection overrides and informational Location retention need curl's normal completion path.
+			if (curl_easy_header(*client.curl, "Proxy-Connection", 0, CURLH_HEADER, -1, &header) != CURLHE_MISSING ||
+			    (CurlRetainsInformationalLocation() &&
+			     curl_easy_header(*client.curl, "Location", 0, CURLH_1XX, -1, &header) != CURLHE_MISSING)) {
+				return false;
+			}
+			// Multiple Location fields can differ from curl's retained redirect target, so drain those too.
+			if (curl_easy_header(*client.curl, "Location", 0, CURLH_HEADER, -1, &header) != CURLHE_OK || !header ||
+			    !header->value || !header->value[0] || header->amount != 1) {
+				return false;
+			}
+			char *effective_url = nullptr;
+			if (curl_easy_getinfo(*client.curl, CURLINFO_EFFECTIVE_URL, &effective_url) != CURLE_OK || !effective_url) {
+				return false;
+			}
+
+			if (version == CURL_HTTP_VERSION_1_0) {
+				// Curl accepts some malformed keep-alive fields, leave explicit policies other than plain close to it.
+				const auto result = curl_easy_header(*client.curl, "Connection", 0, CURLH_HEADER, -1, &header);
+				return result == CURLHE_MISSING || (result == CURLHE_OK && header && header->amount == 1 &&
+				                                    header->value && StringUtil::CIEquals(header->value, "close"));
+			}
+			bool close = false;
+			bool chunked = false;
+			if (!TryReadCurlHeaderToken(*client.curl, "Connection", "close", close) ||
+			    !TryReadCurlHeaderToken(*client.curl, "Transfer-Encoding", "chunked", chunked)) {
+				return false;
+			}
+			// FORBID_REUSE is not curl's native connection-close state and must not enable this optimization.
+			return close || (content_length < 0 && !chunked);
 		}
 
 		void StartResponse() {
@@ -884,19 +1000,14 @@ private:
 			// At the limit, the final 3xx is delivered normally rather than followed.
 			transfer.SetRedirectSuppression(follow_location && hop < MAX_REDIRECTS);
 			res = curl->Execute();
-			if (res != CURLE_OK || !transfer.ShouldFollowRedirect()) {
+			if (!transfer.ShouldFollowRedirect(res)) {
 				break;
 			}
 			const auto response_code = curl->GetResponseCode();
 			const bool switch_to_get =
 			    has_body && (response_code == 303 || (is_post && (response_code == 301 || response_code == 302)));
-			char *redirect_url = nullptr;
-			if (curl_easy_getinfo(*curl, CURLINFO_REDIRECT_URL, &redirect_url) != CURLE_OK || !redirect_url) {
-				break;
-			}
 			auto next_url = make_uniq<CURLURLHandle>();
-			res = ParseRedirectURL(*next_url, redirect_url);
-			if (res != CURLE_OK) {
+			if (!transfer.ResolveRedirectURL(*next_url, res)) {
 				break;
 			}
 			// Once stripped, HTTP credentials stay absent even on a return to the original origin.
