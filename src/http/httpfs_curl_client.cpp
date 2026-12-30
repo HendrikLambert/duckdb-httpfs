@@ -1,5 +1,6 @@
 #include "http/httpfs_client.hpp"
 #include "http/http_state.hpp"
+#include "http/http_redirect.hpp"
 #include "duckdb/common/thread_annotation/thread_annotation.hpp"
 #include "duckdb/logging/logger.hpp"
 
@@ -197,10 +198,6 @@ static bool CurlRetainsInformationalLocation() {
 	return retains_location;
 }
 
-static bool IsRedirectStatus(uint16_t status) {
-	return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
-}
-
 // A redirect that drops the body must also drop these body headers.
 static bool IsBodyHeader(const string &name) {
 	return StringUtil::CIEquals(name, "Content-Length") || StringUtil::CIEquals(name, "Content-Type") ||
@@ -385,8 +382,10 @@ private:
 
 		// Tracks whether the explicit redirect loop must withhold a response from core.
 		enum class RedirectState : uint8_t {
-			//! Following is disabled or the redirect limit has been reached.
+			//! Following is disabled.
 			DISABLED,
+			//! An eligible redirect exhausted the hop budget, deliver this response normally.
+			LIMIT_REACHED,
 			//! Inspect the next header block without carrying a Location from the previous one.
 			CHECK_RESPONSE,
 			//! A preceding 1xx supplied Location, which a later 3xx may use without its own.
@@ -427,9 +426,9 @@ private:
 		}
 
 	public:
-		// The explicit loop suppresses delivery only while it can follow another hop.
-		void SetRedirectSuppression(bool suppress) {
-			redirect_state = suppress ? RedirectState::CHECK_RESPONSE : RedirectState::DISABLED;
+		void SetRedirectContext(idx_t redirects_followed_p) {
+			redirects_followed = redirects_followed_p;
+			redirect_state = client.follow_location ? RedirectState::CHECK_RESPONSE : RedirectState::DISABLED;
 		}
 
 		bool ShouldFollowRedirect(CURLcode result) const {
@@ -576,10 +575,18 @@ private:
 
 			if (has_location && status >= 100 && status < 200 && CurlRetainsInformationalLocation()) {
 				redirect_state = RedirectState::HAVE_INFORMATIONAL_LOCATION;
-			} else if (has_location && IsRedirectStatus(status)) {
+				return;
+			}
+			switch (DecideHTTPRedirect(status, has_location, client.follow_location, redirects_followed)) {
+			case HTTPRedirectDecision::FOLLOW:
 				redirect_state = RedirectState::DISCARD_RESPONSE;
-			} else {
+				break;
+			case HTTPRedirectDecision::LIMIT_REACHED:
+				redirect_state = RedirectState::LIMIT_REACHED;
+				break;
+			case HTTPRedirectDecision::DELIVER_RESPONSE:
 				redirect_state = RedirectState::CHECK_RESPONSE;
+				break;
 			}
 		}
 
@@ -699,6 +706,7 @@ private:
 		idx_t bytes_received = 0;
 		//! The header block delivered to core, not a later block from a followed response.
 		optional_idx selected_response;
+		idx_t redirects_followed = 0;
 		RedirectState redirect_state = RedirectState::DISABLED;
 		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
@@ -983,7 +991,6 @@ private:
 	// Curl still owns authentication resends and 417 handling within each transfer.
 	unique_ptr<HTTPResponse> ExecuteRequest(BaseRequest &info, CURLURLHandle &origin_url,
 	                                        const string &content_type = string()) {
-		static constexpr idx_t MAX_REDIRECTS = 20;
 		unique_ptr<CURLURLHandle> hop_url;
 		CURLRequestHeaders hop_headers;
 		// Detach callbacks before cleanup can discard the handle, then release borrowed hop data.
@@ -997,8 +1004,7 @@ private:
 		bool at_origin = true;
 		CURLcode res;
 		for (idx_t hop = 0;; hop++) {
-			// At the limit, the final 3xx is delivered normally rather than followed.
-			transfer.SetRedirectSuppression(follow_location && hop < MAX_REDIRECTS);
+			transfer.SetRedirectContext(hop);
 			res = curl->Execute();
 			if (!transfer.ShouldFollowRedirect(res)) {
 				break;

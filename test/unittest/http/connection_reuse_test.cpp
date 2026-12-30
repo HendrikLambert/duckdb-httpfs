@@ -3,6 +3,7 @@
 
 #include "http/http_test_helper.hpp"
 #include "http/http_metadata_cache.hpp"
+#include "http/http_redirect.hpp"
 #include "http/http_request_session.hpp"
 #include "http/http_state.hpp"
 #include "http/httpfs_client.hpp"
@@ -210,6 +211,53 @@ private:
 	bool body_released = false;
 	bool stopping = false;
 	idx_t redirect_requests = 0;
+};
+
+class RedirectChainServer {
+public:
+	explicit RedirectChainServer(const string &destination, idx_t count) {
+		for (idx_t i = 0; i < count; i++) {
+			const auto path = "/" + to_string(i);
+			const auto location = i + 1 == count ? destination : "/" + to_string(i + 1);
+			server.Get(path, [this, location](const httplib::Request &request, httplib::Response &response) {
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					paths.push_back(request.path);
+				}
+				response.status = 307;
+				response.set_header("Location", location);
+				response.set_header("X-Intermediate", "redirect");
+			});
+		}
+		const auto port = server.bind_to_any_port("127.0.0.1");
+		if (port <= 0) {
+			throw IOException("Failed to bind redirect chain test server");
+		}
+		url = StringUtil::Format("http://127.0.0.1:%d/0", port);
+		server_thread = std::thread([this] { server.listen_after_bind(); });
+		server.wait_until_ready();
+	}
+
+	~RedirectChainServer() {
+		server.stop();
+		server_thread.join();
+	}
+
+	const string &URL() const {
+		return url;
+	}
+
+	vector<string> Paths() {
+		std::lock_guard<std::mutex> guard(lock);
+		return paths;
+	}
+
+private:
+	httplib::Server server;
+	std::thread server_thread;
+	string url;
+	std::mutex lock;
+	vector<string> paths;
 };
 
 static void WithRedirectRequest(const string &method, const string &url, const HTTPHeaders &headers,
@@ -2535,6 +2583,123 @@ TEST_CASE("Curl PUT and PATCH consumer stops and exceptions allow direct client 
 	CHECK(response_calls == 1);
 	CHECK(content_calls == (stop_in_body ? 1 : 0));
 	CHECK(server.Observations().size() == 2);
+}
+
+TEST_CASE("HTTP redirect decisions apply the limit only to eligible redirects", "[httpfs][redirect-policy]") {
+	const auto status = GENERATE(301, 302, 303, 307, 308);
+	CAPTURE(status);
+	CHECK(DecideHTTPRedirect(status, true, true, 0) == HTTPRedirectDecision::FOLLOW);
+	CHECK(DecideHTTPRedirect(status, true, true, 19) == HTTPRedirectDecision::FOLLOW);
+	CHECK(DecideHTTPRedirect(status, true, true, 20) == HTTPRedirectDecision::LIMIT_REACHED);
+	CHECK(DecideHTTPRedirect(status, true, true, 21) == HTTPRedirectDecision::LIMIT_REACHED);
+	for (idx_t count : {0, 20, 21}) {
+		CAPTURE(count);
+		CHECK(DecideHTTPRedirect(status, true, false, count) == HTTPRedirectDecision::DELIVER_RESPONSE);
+		CHECK(DecideHTTPRedirect(status, false, true, count) == HTTPRedirectDecision::DELIVER_RESPONSE);
+		CHECK(DecideHTTPRedirect(status, false, false, count) == HTTPRedirectDecision::DELIVER_RESPONSE);
+	}
+}
+
+TEST_CASE("HTTP redirect decisions deliver nonredirect statuses at any hop count", "[httpfs][redirect-policy]") {
+	const auto status = GENERATE(100, 200, 204, 300, 304, 305, 306, 400, 503);
+	CAPTURE(status);
+	for (idx_t count : {0, 19, 20, 21}) {
+		CAPTURE(count);
+		CHECK(DecideHTTPRedirect(status, true, true, count) == HTTPRedirectDecision::DELIVER_RESPONSE);
+	}
+}
+
+TEST_CASE("Curl terminal delivery preserves completion and consumer STOP at the redirect limit",
+          "[httpfs][curl][shared-redirect-loop][redirect-limit]") {
+	MockS3ServerConfig config;
+	bool stop_in_headers = false;
+	bool truncated = false;
+	config.full_get.response_headers = {{"Location", "/must-not-follow"}, {"X-Terminal", "terminal"}};
+	SECTION("200 with Location") {
+		config.full_get.status = 200;
+	}
+	SECTION("304 with Location") {
+		config.full_get.status = 304;
+	}
+	SECTION("307 without Location") {
+		config.full_get.status = 307;
+		config.full_get.response_headers.erase(config.full_get.response_headers.begin());
+	}
+	SECTION("Truncated terminal redirect") {
+		config.full_get.status = 307;
+		truncated = true;
+	}
+	SECTION("Header STOP on the terminal redirect") {
+		config.full_get.status = 307;
+		stop_in_headers = true;
+	}
+	const auto status = config.full_get.status;
+	const bool bodyless = status == 304;
+	config.full_get.chunked = !bodyless;
+	config.full_get.truncate_chunked = truncated;
+	config.full_get.response_trailers = {{"X-Terminal-Trailer", "trailer"}};
+	MockS3Server terminal(std::move(config));
+	RedirectChainServer redirects(terminal.HTTPPath(), 20);
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = stop_in_headers ? 1 : 0;
+	params.retry_wait_ms = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	GetRequestInfo request(redirects.URL(), {}, params);
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	idx_t response_calls = 0;
+	idx_t content_calls = 0;
+	optional_ptr<const HTTPResponse> callback_response;
+	string content;
+	request.response_headers_handler = [&](const HTTPResponse &response) {
+		response_calls++;
+		callback_response = &response;
+		CHECK(response.status == HTTPUtil::ToStatusCode(status));
+		CHECK(response.url == request.url);
+		CHECK(response.GetHeaderValue("X-Terminal") == "terminal");
+		CHECK_FALSE(response.HasHeader("X-Intermediate"));
+		CHECK_FALSE(response.HasHeader("X-Terminal-Trailer"));
+		CHECK(response.body.empty());
+		CHECK(content.empty());
+		return stop_in_headers ? HTTPResponseAction::STOP : HTTPResponseAction::CONTINUE;
+	};
+	request.response_content_handler = [&](const_data_ptr_t data, idx_t size) {
+		CHECK(response_calls == 1);
+		content_calls++;
+		content.append(const_char_ptr_cast(data), size);
+		return HTTPResponseAction::CONTINUE;
+	};
+	auto response = http_util.Request(request);
+	REQUIRE(response);
+	CHECK(response->status == HTTPUtil::ToStatusCode(status));
+	CHECK(response->HasRequestError() == truncated);
+	CHECK(response->stopped_by_callback == stop_in_headers);
+	if (truncated) {
+		CHECK(response->request_error_type == HTTPRequestErrorType::TRANSPORT);
+	}
+	CHECK(response_calls == 1);
+	CHECK(callback_response.get() == response.get());
+	CHECK(response->body.empty());
+	CHECK(content == (bodyless || stop_in_headers ? string() : terminal.ObjectData()));
+	CHECK((content_calls == 0) == (bodyless || stop_in_headers));
+	if (!stop_in_headers) {
+		CHECK(request.bytes_received == content.size());
+	}
+	if (!bodyless && !stop_in_headers && !truncated) {
+		CHECK(response->GetHeaderValue("X-Terminal-Trailer") == "trailer");
+	} else {
+		CHECK_FALSE(response->HasHeader("X-Terminal-Trailer"));
+	}
+	auto paths = redirects.Paths();
+	REQUIRE(paths.size() == 20);
+	for (idx_t i = 0; i < paths.size(); i++) {
+		CHECK(paths[i] == "/" + to_string(i));
+	}
+	auto observations = terminal.Observations();
+	REQUIRE(observations.size() == 1);
+	CHECK(observations[0].method == "GET");
+	CHECK(observations[0].status == status);
 }
 
 TEST_CASE("Curl shared redirects deliver the terminal response after twenty follows",
