@@ -3,6 +3,7 @@
 
 #include "http/http_test_helper.hpp"
 #include "http/http_metadata_cache.hpp"
+#include "http/curl_url.hpp"
 #include "http/http_redirect.hpp"
 #include "http/http_request_session.hpp"
 #include "http/http_state.hpp"
@@ -83,6 +84,7 @@ public:
 				redirect_requests++;
 				redirect_method = request.method;
 				redirect_body = request.body;
+				redirect_headers = request.headers;
 			}
 			response.status = status;
 			response.set_header("X-Intermediate", "redirect");
@@ -114,6 +116,7 @@ public:
 				destination_target = request.target;
 				destination_method = request.method;
 				destination_body = request.body;
+				destination_headers = request.headers;
 				destination_seen = true;
 				destination_before_body = !body_released;
 			}
@@ -178,6 +181,16 @@ public:
 		return destination_body;
 	}
 
+	httplib::Headers RedirectHeaders() {
+		std::lock_guard<std::mutex> guard(lock);
+		return redirect_headers;
+	}
+
+	httplib::Headers DestinationHeaders() {
+		std::lock_guard<std::mutex> guard(lock);
+		return destination_headers;
+	}
+
 	bool DestinationBeforeBody() {
 		std::lock_guard<std::mutex> guard(lock);
 		return destination_seen && destination_before_body;
@@ -204,6 +217,8 @@ private:
 	string redirect_body;
 	string destination_method;
 	string destination_body;
+	httplib::Headers redirect_headers;
+	httplib::Headers destination_headers;
 	std::mutex lock;
 	std::condition_variable destination_reached;
 	bool destination_seen = false;
@@ -212,6 +227,156 @@ private:
 	bool stopping = false;
 	idx_t redirect_requests = 0;
 };
+
+// Capture bytes without trusting Content-Length, so a bodyless GET with a stale length cannot block the fixture.
+class RawBodyRedirectServer : public httplib::Server {
+public:
+	struct Request {
+		string method;
+		string target;
+		HTTPHeaders headers;
+		string body;
+		bool headers_complete = false;
+	};
+
+	explicit RawBodyRedirectServer(int32_t status_p, const string &location_p = "/destination")
+	    : status(status_p), location(location_p) {
+		set_keep_alive_parking(false);
+		const auto port = bind_to_any_port("127.0.0.1");
+		if (port <= 0) {
+			throw IOException("Failed to bind raw redirect test server");
+		}
+		url = StringUtil::Format("http://127.0.0.1:%d/redirect", port);
+		server_thread = std::thread([this] { listen_after_bind(); });
+		wait_until_ready();
+	}
+
+	~RawBodyRedirectServer() override {
+		stop();
+		server_thread.join();
+	}
+
+	const string &URL() const {
+		return url;
+	}
+
+	string DestinationURL() const {
+		return url.substr(0, url.rfind('/')) + "/destination";
+	}
+
+	vector<Request> Requests() {
+		std::lock_guard<std::mutex> guard(lock);
+		return requests;
+	}
+
+private:
+	bool process_and_close_socket(socket_t socket) override {
+		struct SocketGuard {
+			socket_t socket;
+			~SocketGuard() {
+				httplib::detail::shutdown_socket(socket);
+				httplib::detail::close_socket(socket);
+			}
+		} guard {socket};
+		// Two seconds overall, with 120 ms idle after complete headers to observe the actual payload.
+		httplib::detail::SocketStream stream(socket, 2, 0, 1, 0, 2000, std::chrono::steady_clock::now());
+		string wire;
+		idx_t boundary = string::npos;
+		char buffer[4096];
+		while (wire.size() < 65536) {
+			const auto count = stream.read(buffer, sizeof(buffer));
+			if (count <= 0) {
+				break;
+			}
+			wire.append(buffer, static_cast<idx_t>(count));
+			if (boundary == string::npos) {
+				boundary = wire.find("\r\n\r\n");
+				if (boundary != string::npos) {
+					stream.set_read_timeout(0, 120000);
+				}
+			}
+		}
+		Request request;
+		request.headers_complete = boundary != string::npos;
+		if (request.headers_complete) {
+			const auto lines = StringUtil::Split(wire.substr(0, boundary), "\r\n");
+			const auto first_line = StringUtil::Split(lines[0], ' ');
+			if (first_line.size() >= 2) {
+				request.method = first_line[0];
+				request.target = first_line[1];
+			}
+			for (idx_t i = 1; i < lines.size(); i++) {
+				const auto colon = lines[i].find(':');
+				if (colon != string::npos) {
+					auto value = lines[i].substr(colon + 1);
+					StringUtil::Trim(value);
+					request.headers.Append(lines[i].substr(0, colon), value);
+				}
+			}
+			request.body = wire.substr(boundary + 4);
+		}
+		const bool redirect = request.target == "/redirect";
+		{
+			std::lock_guard<std::mutex> lock_guard(lock);
+			requests.push_back(std::move(request));
+		}
+		const string response = redirect ? "HTTP/1.1 " + to_string(status) + " Redirect\r\nLocation: " + location +
+		                                       "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+		                                 : "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+		idx_t offset = 0;
+		while (offset < response.size()) {
+			const auto count = stream.write(response.data() + offset, response.size() - offset);
+			if (count <= 0) {
+				return false;
+			}
+			offset += static_cast<idx_t>(count);
+		}
+		return true;
+	}
+
+	int32_t status;
+	string location;
+	string url;
+	std::thread server_thread;
+	std::mutex lock;
+	vector<Request> requests;
+};
+
+static string RunNativeRedirectPost(const string &url, const HTTPHeaders &headers, const string &payload,
+                                    const string &bearer_token = string()) {
+	unique_ptr<curl_slist, decltype(&curl_slist_free_all)> native_headers(nullptr, curl_slist_free_all);
+	for (const auto &header : headers) {
+		const auto line = header.first + (header.second.empty() ? ";" : ": " + header.second);
+		auto appended = curl_slist_append(native_headers.get(), line.c_str());
+		REQUIRE(appended);
+		native_headers.release();
+		native_headers.reset(appended);
+	}
+	string content;
+	CURLHandle curl(false);
+	curl.SetOption(CURLOPT_URL, url.c_str());
+	curl.SetOption(CURLOPT_PROXY, "");
+	curl.SetOption(CURLOPT_FOLLOWLOCATION, 1L);
+	curl.SetOption(CURLOPT_MAXREDIRS, 20L);
+	curl.SetOption(CURLOPT_TIMEOUT, 5L);
+	curl.SetOption(CURLOPT_NOSIGNAL, 1L);
+	curl.SetOption(CURLOPT_HTTPHEADER, native_headers.get());
+	curl.SetOption(CURLOPT_POSTFIELDS, payload.c_str());
+	curl.SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(payload.size()));
+	if (!bearer_token.empty()) {
+		curl.SetOption(CURLOPT_XOAUTH2_BEARER, bearer_token.c_str());
+		curl.SetOption(CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
+	}
+	curl.SetOption(
+	    CURLOPT_WRITEFUNCTION, +[](char *data, size_t size, size_t count, void *context) -> size_t {
+		    static_cast<string *>(context)->append(data, size * count);
+		    return size * count;
+	    });
+	curl.SetOption(CURLOPT_WRITEDATA, &content);
+	REQUIRE(curl.Execute() == CURLE_OK);
+	CHECK(curl.GetResponseCode() == 200);
+	return content;
+}
 
 class RedirectChainServer {
 public:
@@ -1711,7 +1876,8 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
           "[httpfs][curl][shared-redirect-loop][redirect-method-policy]") {
 	const string method = GENERATE("GET", "HEAD", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
 	const auto status = GENERATE(301, 302, 303, 307, 308);
-	CAPTURE(method, status);
+	const auto explicit_content_type = GENERATE(false, true);
+	CAPTURE(method, status, explicit_content_type);
 	const bool post = method == "POST" || method == "GET-with-body";
 	const bool has_body = post || method == "PUT" || method == "PATCH";
 	const bool drops_body = has_body && (status == 303 || (post && (status == 301 || status == 302)));
@@ -1745,11 +1911,13 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 	HTTPHeaders headers;
 	headers.Set("X-Keep", "caller header");
 	if (has_body) {
-		headers.Set("cOnTeNt-LeNgTh", to_string(payload.size()));
-		headers.Set("cOnTeNt-TyPe", "text/plain");
-		headers.Set("Content-MD5", "caller-md5");
-		headers.Set("x-amz-content-sha256", "caller-sha256");
-		headers.Set("X-Amz-Checksum-Crc32", "caller-checksum");
+		// Stale lengths and opaque checksum headers are covered by the raw fixture, not the S3 parser.
+		if (!drops_body) {
+			headers.Set("cOnTeNt-LeNgTh", to_string(payload.size()));
+		}
+		if (explicit_content_type) {
+			headers.Set("cOnTeNt-TyPe", "application/caller");
+		}
 	}
 	const auto url = server.HTTPPath() + "?uploads=";
 	WithRedirectRequest(method, url, headers, params, payload, [&](BaseRequest &request) {
@@ -1796,6 +1964,8 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 		CHECK(request.type == original_type);
 		CHECK(request.url == url);
 		CHECK(request.path == original_path);
+		CHECK(request.request_body_length == (has_body ? payload.size() : 0));
+		CHECK(request.headers.HasHeader("Content-Type") == (has_body && explicit_content_type));
 		for (const auto &header : headers) {
 			CHECK(request.headers.GetHeaderValue(header.first) == header.second);
 		}
@@ -1812,11 +1982,86 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 	CHECK(followed[0].status == 200);
 	CHECK(followed[0].method == final_method);
 	CHECK(followed[0].body_digest == MockS3DigestBody(has_body && !drops_body ? payload : string()));
+	if (has_body) {
+		const string content_type = explicit_content_type ? "application/caller"
+		                            : post                ? "application/octet-stream"
+		                                                  : "text/plain";
+		CHECK(MockS3HeaderValues(redirects[0], "Content-Type") == vector<string> {content_type});
+		CHECK(MockS3HeaderValues(followed[0], "Content-Type") == vector<string> {content_type});
+	}
 	for (const auto &header : headers) {
 		CHECK(MockS3HeaderValues(redirects[0], header.first) == vector<string> {header.second});
-		const bool removed = drops_body && header.first != "X-Keep";
-		CHECK(MockS3HeaderValues(followed[0], header.first) ==
-		      (removed ? vector<string> {} : vector<string> {header.second}));
+		CHECK(MockS3HeaderValues(followed[0], header.first) == vector<string> {header.second});
+	}
+}
+
+TEST_CASE("Curl redirects retain caller body headers without sending a discarded payload",
+          "[.][httpfs][curl][shared-redirect-loop][redirect-body-headers][redirect-native-control]") {
+	const auto status = GENERATE(301, 302, 303, 307, 308);
+	const auto native_follow = GENERATE(false, true);
+	const auto cross_origin = GENERATE(false, true);
+	CAPTURE(status, native_follow, cross_origin);
+	unique_ptr<RawBodyRedirectServer> target;
+	if (cross_origin) {
+		target = make_uniq<RawBodyRedirectServer>(status);
+	}
+	RawBodyRedirectServer server(status, target ? target->DestinationURL() : "/destination");
+	const string payload = "caller body";
+	HTTPHeaders headers;
+	headers.Set("cOnTeNt-LeNgTh", to_string(payload.size()));
+	headers.Set("cOnTeNt-TyPe", "application/caller");
+	headers.Set("Content-MD5", "caller-md5");
+	headers.Set("x-amz-content-sha256", "caller-sha256");
+	headers.Set("X-Amz-Checksum-Crc32", "caller-checksum");
+	headers.Set("Proxy-Authorization", "Basic caller-proxy");
+	headers.Set("X-Keep", "caller header");
+	// No Expect handshake, the capture window measures payload bytes rather than an upload delay.
+	headers.Set("Expect", "");
+	if (native_follow) {
+		CHECK(RunNativeRedirectPost(server.URL(), headers, payload) == "done");
+	} else {
+		HTTPFSCurlUtil http_util;
+		HTTPFSParams params(http_util);
+		params.retries = 0;
+		params.timeout = 5;
+		params.follow_location = true;
+		auto client = http_util.InitializeClient(params, server.URL());
+		PostRequestInfo request(server.URL(), headers, params, const_data_ptr_cast(payload.data()), payload.size());
+		const auto original_path = request.path;
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		REQUIRE(response->Success());
+		CHECK(response->body == "done");
+		CHECK(request.type == RequestType::POST_REQUEST);
+		CHECK(request.url == server.URL());
+		CHECK(request.path == original_path);
+		CHECK(request.buffer_in == const_data_ptr_cast(payload.data()));
+		CHECK(request.buffer_in_len == payload.size());
+		for (const auto &header : headers) {
+			CHECK(request.headers.GetHeaderValue(header.first) == header.second);
+		}
+	}
+	auto requests = server.Requests();
+	if (cross_origin) {
+		REQUIRE(requests.size() == 1);
+		const auto followed = target->Requests();
+		REQUIRE(followed.size() == 1);
+		requests.push_back(followed[0]);
+	}
+	REQUIRE(requests.size() == 2);
+	CHECK(requests[0].method == "POST");
+	CHECK(requests[0].target == "/redirect");
+	CHECK(requests[0].body == payload);
+	const bool drops_body = status == 301 || status == 302 || status == 303;
+	CHECK(requests[1].method == (drops_body ? "GET" : "POST"));
+	CHECK(requests[1].target == "/destination");
+	CHECK(requests[1].body == (drops_body ? string() : payload));
+	for (const auto &request : requests) {
+		CHECK(request.headers_complete);
+		CHECK_FALSE(request.headers.HasHeader("Transfer-Encoding"));
+		for (const auto &header : headers) {
+			CHECK(request.headers.GetHeaderValues(header.first) == vector<string> {header.second});
+		}
 	}
 }
 
@@ -2120,7 +2365,7 @@ TEST_CASE("Curl closing redirects do not bypass malformed Content-Length",
 	CHECK_FALSE(server.DestinationSeen());
 }
 
-TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on direct reuse",
+TEST_CASE("Curl shared redirects withhold origin credentials off origin and restore bearer on direct reuse",
           "[httpfs][curl][shared-redirect-loop][redirect-credentials][redirect-host]") {
 	enum class Failure { NONE, MALFORMED_LOCATION, CALLBACK_EXCEPTION };
 	const auto explicit_authorization = GENERATE(false, true);
@@ -2196,9 +2441,10 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 		CHECK(followed[1].status == 200);
 	}
 	for (const auto &observation : followed) {
-		for (const auto *name : {"Authorization", "Proxy-Authorization", "Cookie"}) {
+		for (const auto *name : {"Authorization", "Cookie"}) {
 			CHECK(MockS3HeaderValues(observation, name).empty());
 		}
+		CHECK(MockS3HeaderValues(observation, "Proxy-Authorization") == vector<string> {"Basic caller-proxy"});
 		CHECK(MockS3HeaderValues(observation, "X-Keep") == vector<string> {"caller header"});
 		CHECK(MockS3HeaderValues(observation, "Host") == vector<string> {target.Endpoint()});
 	}
@@ -2219,6 +2465,154 @@ TEST_CASE("Curl shared redirects keep credentials stripped and restore bearer on
 	CHECK(MockS3HeaderValues(redirects[1], "Cookie").empty());
 	for (const auto &header : headers) {
 		CHECK(request.headers.GetHeaderValue(header.first) == header.second);
+	}
+}
+
+TEST_CASE("Curl redirects restore origin credentials and Host without restoring the dropped body",
+          "[httpfs][curl][shared-redirect-loop][redirect-credentials][redirect-host][redirect-native-control]") {
+	const auto explicit_authorization = GENERATE(false, true);
+	const auto cross_origin = GENERATE(false, true);
+	const auto native_follow = GENERATE(false, true);
+	const auto explicit_content_type = GENERATE(false, true);
+	const auto status = GENERATE(302, 303);
+	const string content_type = explicit_content_type ? "application/caller" : "application/octet-stream";
+	CAPTURE(explicit_authorization, cross_origin, native_follow, explicit_content_type, status);
+	unique_ptr<MockS3Server> target;
+	ClosingRedirectServer server(status, ClosingRedirectFraming::CONTENT_LENGTH, false, false,
+	                             [&](const string &destination) {
+		                             if (!cross_origin) {
+			                             return destination;
+		                             }
+		                             MockS3ServerConfig config;
+		                             config.full_get.status = 307;
+		                             config.full_get.response_headers = {{"Location", destination}};
+		                             target = make_uniq<MockS3Server>(std::move(config));
+		                             return target->HTTPPath();
+	                             });
+	HTTPFSCurlUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	params.bearer_token = "configured-token";
+	params.extra_headers["X-Extra"] = "configured header";
+	params.extra_headers["X-Keep"] = "must not replace caller";
+	params.extra_headers["X-Empty"] = "";
+	HTTPHeaders headers;
+	if (explicit_authorization) {
+		headers.Set("Authorization", "Bearer caller-token");
+	}
+	headers.Set("Proxy-Authorization", "Basic caller-proxy");
+	headers.Set("Cookie", "caller-cookie=1");
+	headers.Set("Host", "caller-vhost.test");
+	headers.Set("X-Keep", "caller header");
+	if (explicit_content_type) {
+		headers.Set("Content-Type", content_type);
+	}
+	headers.Append("X-Repeated", "first");
+	headers.Append("X-Repeated", "second");
+	const string payload = "body before redirect";
+	unique_ptr<HTTPClient> client;
+	if (native_follow) {
+		auto native_headers = headers;
+		// Match the adapter's installed fallback, rather than curl's form default.
+		native_headers.InsertIfAbsent("Content-Type", content_type);
+		for (const auto &header : params.extra_headers) {
+			native_headers.InsertIfAbsent(header.first, header.second);
+		}
+		CHECK(RunNativeRedirectPost(server.URL(), native_headers, payload, params.bearer_token) == "destination body");
+	} else {
+		client = http_util.InitializeClient(params, server.URL());
+		PostRequestInfo request(server.URL(), headers, params, const_data_ptr_cast(payload.data()), payload.size());
+		const auto original_path = request.path;
+		auto response = http_util.Request(request, client);
+		REQUIRE(response);
+		REQUIRE(response->Success());
+		CHECK(response->body == "destination body");
+		CHECK(request.type == RequestType::POST_REQUEST);
+		CHECK(request.url == server.URL());
+		CHECK(request.path == original_path);
+		CHECK(request.buffer_in == const_data_ptr_cast(payload.data()));
+		CHECK(request.buffer_in_len == payload.size());
+		CHECK(request.headers.HasHeader("Content-Type") == explicit_content_type);
+		for (const auto &header : headers) {
+			CHECK(request.headers.GetHeaderValues(header.first) == headers.GetHeaderValues(header.first));
+		}
+	}
+	CHECK(server.RedirectRequests() == 1);
+	CHECK(server.DestinationTarget() == "/destination");
+	CHECK(server.RedirectMethod() == "POST");
+	CHECK(server.RedirectBody() == payload);
+	CHECK(server.DestinationMethod() == "GET");
+	CHECK(server.DestinationBody().empty());
+	const auto initial = server.RedirectHeaders();
+	const auto returned = server.DestinationHeaders();
+	REQUIRE(initial.count("Authorization") == 1);
+	CHECK(initial.find("Authorization")->second ==
+	      (explicit_authorization ? "Bearer caller-token" : "Bearer configured-token"));
+	for (const auto *name : {"Host", "Cookie", "Proxy-Authorization", "X-Keep"}) {
+		REQUIRE(initial.count(name) == 1);
+		CHECK(initial.find(name)->second == headers.GetHeaderValue(name));
+	}
+	if (cross_origin) {
+		auto followed = target->Observations();
+		REQUIRE(followed.size() == 1);
+		CHECK(followed[0].status == 307);
+		CHECK(followed[0].method == "GET");
+		CHECK(followed[0].body_size == 0);
+		for (const auto *name : {"Authorization", "Cookie", "Content-Length"}) {
+			CHECK(MockS3HeaderValues(followed[0], name).empty());
+		}
+		CHECK(MockS3HeaderValues(followed[0], "Proxy-Authorization") == vector<string> {"Basic caller-proxy"});
+		CHECK(MockS3HeaderValues(followed[0], "Content-Type") == vector<string> {content_type});
+		CHECK(MockS3HeaderValues(followed[0], "Host") == vector<string> {target->Endpoint()});
+		CHECK(MockS3HeaderValues(followed[0], "X-Keep") == vector<string> {"caller header"});
+		CHECK(MockS3HeaderValues(followed[0], "X-Extra") == vector<string> {"configured header"});
+		CHECK(MockS3HeaderValues(followed[0], "X-Empty") == vector<string> {""});
+		CHECK(MockS3HeaderValues(followed[0], "X-Repeated") == vector<string> {"first", "second"});
+	}
+	REQUIRE(returned.count("Authorization") == 1);
+	CHECK(returned.find("Authorization")->second ==
+	      (explicit_authorization ? "Bearer caller-token" : "Bearer configured-token"));
+	CHECK(returned.count("Content-Length") == 0);
+	for (const auto *name : {"X-Extra", "X-Empty", "X-Repeated"}) {
+		const vector<string> expected = string(name) == "X-Repeated" ? vector<string> {"first", "second"}
+		                                                             : vector<string> {params.extra_headers.at(name)};
+		for (const auto &observed : {initial, returned}) {
+			vector<string> values;
+			const auto range = observed.equal_range(name);
+			for (auto entry = range.first; entry != range.second; ++entry) {
+				values.push_back(entry->second);
+			}
+			CHECK(values == expected);
+		}
+	}
+	for (const auto &observed : {initial, returned}) {
+		REQUIRE(observed.count("Content-Type") == 1);
+		CHECK(observed.find("Content-Type")->second == content_type);
+	}
+	for (const auto *name : {"Host", "Cookie", "Proxy-Authorization", "X-Keep"}) {
+		REQUIRE(returned.count(name) == 1);
+		CHECK(returned.find(name)->second == headers.GetHeaderValue(name));
+	}
+	if (!native_follow) {
+		optional_ptr<HTTPClient> supplied_client = client.get();
+		GetRequestInfo followup(server.DestinationURL(), {}, params);
+		auto response = http_util.Request(followup, client);
+		REQUIRE(response);
+		REQUIRE(response->Success());
+		CHECK(response->body == "destination body");
+		CHECK(client.get() == supplied_client.get());
+		CHECK(server.DestinationMethod() == "GET");
+		CHECK(server.DestinationBody().empty());
+		const auto reused = server.DestinationHeaders();
+		REQUIRE(reused.count("Authorization") == 1);
+		CHECK(reused.find("Authorization")->second == "Bearer configured-token");
+		REQUIRE(reused.count("Host") == 1);
+		CHECK(reused.find("Host")->second != "caller-vhost.test");
+		for (const auto *name : {"Cookie", "Proxy-Authorization", "Content-Type", "Content-Length"}) {
+			CHECK(reused.count(name) == 0);
+		}
 	}
 }
 
@@ -2583,6 +2977,84 @@ TEST_CASE("Curl PUT and PATCH consumer stops and exceptions allow direct client 
 	CHECK(response_calls == 1);
 	CHECK(content_calls == (stop_in_body ? 1 : 0));
 	CHECK(server.Observations().size() == 2);
+}
+
+TEST_CASE("HTTP redirect header policy scopes origin credentials and preserves caller metadata",
+          "[httpfs][redirect-policy]") {
+	for (const auto *name : {"aUtHoRiZaTiOn", "cOoKiE", "hOsT"}) {
+		CAPTURE(name);
+		CHECK(KeepHTTPRedirectHeader(name, true));
+		CHECK_FALSE(KeepHTTPRedirectHeader(name, false));
+	}
+	for (const auto *name :
+	     {"cOnTeNt-LeNgTh", "Content-Type", "Content-MD5", "x-amz-content-sha256", "X-AmZ-ChEcKsUm-Crc32",
+	      "Proxy-Authorization", "X-Keep", "Content-Encoding", "Authorization-Info", "X-Amz-Meta-Checksum"}) {
+		CAPTURE(name);
+		CHECK(KeepHTTPRedirectHeader(name, true));
+		CHECK(KeepHTTPRedirectHeader(name, false));
+	}
+}
+
+TEST_CASE("Curl URL origins compare scheme host effective port and IPv6 zone", "[httpfs][curl][curl-url]") {
+	struct OriginCase {
+		const char *left;
+		const char *right;
+		bool same;
+	};
+	const OriginCase cases[] = {{"HTTP://EXAMPLE.test/a", "http://example.test:80/b?x=1", true},
+	                            {"https://example.test/a", "https://EXAMPLE.test:443/b", true},
+	                            {"http://example.test/", "https://example.test:80/", false},
+	                            {"http://example.test/", "http://other.test/", false},
+	                            {"https://example.test/", "https://example.test:444/", false},
+	                            {"http://[fe80::1%25eth0]/a", "http://[fe80::1%25eth0]:80/b", true},
+	                            {"http://[fe80::1%25eth0]/", "http://[fe80::1%25eth1]/", false}};
+	for (const auto &entry : cases) {
+		CAPTURE(entry.left, entry.right);
+		CURLURLHandle left;
+		CURLURLHandle right;
+		SetCurlBaseURL(left, entry.left);
+		SetCurlBaseURL(right, entry.right);
+		CHECK(SameCurlOrigin(left, right) == entry.same);
+		CHECK(SameCurlOrigin(right, left) == entry.same);
+	}
+	CURLURLHandle missing;
+	REQUIRE_THROWS_WITH(SameCurlOrigin(missing, missing), Catch::Contains("Failed to read curl URL component"));
+}
+
+TEST_CASE("Curl URL helpers preserve initial network paths and resolve redirects", "[httpfs][curl][curl-url]") {
+	auto url_string = [](CURLURLHandle &url) {
+		char *value = nullptr;
+		const auto result = curl_url_get(url.Get(), CURLUPART_URL, &value, 0);
+		unique_ptr<char, decltype(&curl_free)> owned(value, curl_free);
+		REQUIRE(result == CURLUE_OK);
+		REQUIRE(owned);
+		return string(owned.get());
+	};
+	CURLURLHandle initial;
+	SetCurlBaseURL(initial, "http://origin.test");
+	const string path = "//other.test/a/../b?value=a%2fb%20c%25";
+	SetCurlRequestURL(initial, "http://origin.test" + path, path);
+	CHECK(url_string(initial) == "http://origin.test" + path);
+
+	CURLURLHandle redirected;
+	REQUIRE(ResolveCurlRedirectURL(redirected, "http://origin.test/start", "//other.test/destination") == CURLUE_OK);
+	CHECK(url_string(redirected) == "http://other.test/destination");
+	CHECK_FALSE(SameCurlOrigin(initial, redirected));
+	REQUIRE(ResolveCurlRedirectURL(redirected, "http://origin.test/dir/start?old=1", "next?value=a%2fb%20c%25 d") ==
+	        CURLUE_OK);
+	const auto resolved = url_string(redirected);
+	CHECK((resolved == "http://origin.test/dir/next?value=a%2Fb%20c%25%20d" ||
+	       resolved == "http://origin.test/dir/next?value=a%2Fb%20c%25+d"));
+	CHECK(SameCurlOrigin(initial, redirected));
+	// CURLU encodes relative paths even without the redirect flags.
+	SetCurlRequestURL(initial, "http://origin.test/a b", "/a b");
+	CHECK(url_string(initial) == "http://origin.test/a%20b");
+	REQUIRE_THROWS_WITH(SetCurlRequestURL(initial, "http://origin.test//a b", "//a b"),
+	                    Catch::Contains("Failed to construct curl request URL"));
+	REQUIRE(ParseCurlRedirectURL(redirected, "http://origin.test//a b") == CURLUE_OK);
+	CHECK(url_string(redirected) == "http://origin.test//a%20b");
+	CHECK(ParseCurlRedirectURL(redirected, "file:///tmp/redirect") == CURLUE_UNSUPPORTED_SCHEME);
+	CHECK(ParseCurlRedirectURL(redirected, "http://[invalid-ipv6]/file") != CURLUE_OK);
 }
 
 TEST_CASE("HTTP redirect decisions apply the limit only to eligible redirects", "[httpfs][redirect-policy]") {

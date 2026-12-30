@@ -173,22 +173,6 @@ uint16_t CURLHandle::GetResponseCode() {
 	return NumericCast<uint16_t>(response_code);
 }
 
-CURLURLHandle::CURLURLHandle() : CURLURLHandle(curl_url()) {
-}
-
-CURLURLHandle::CURLURLHandle(CURLU *handle_p) : handle(handle_p) {
-	if (!handle) {
-		throw InternalException("Failed to initialize CURL URL");
-	}
-}
-
-CURLURLHandle::CURLURLHandle(const CURLURLHandle &other) : CURLURLHandle(curl_url_dup(other.handle)) {
-}
-
-CURLURLHandle::~CURLURLHandle() {
-	curl_url_cleanup(handle);
-}
-
 static bool CurlRetainsInformationalLocation() {
 	// Since 8.17, curl also accepts Location on informational responses.
 	static const bool retains_location = [] {
@@ -198,58 +182,14 @@ static bool CurlRetainsInformationalLocation() {
 	return retains_location;
 }
 
-// A redirect that drops the body must also drop these body headers.
-static bool IsBodyHeader(const string &name) {
-	return StringUtil::CIEquals(name, "Content-Length") || StringUtil::CIEquals(name, "Content-Type") ||
-	       StringUtil::CIEquals(name, "Content-MD5") || StringUtil::CIEquals(name, "x-amz-content-sha256") ||
-	       StringUtil::CIStartsWith(name, "x-amz-checksum-");
-}
-
-// Headers that carry credentials; a redirect to another origin must not receive them.
-static bool IsCredentialHeader(const string &name) {
-	return StringUtil::CIEquals(name, "Authorization") || StringUtil::CIEquals(name, "Proxy-Authorization") ||
-	       StringUtil::CIEquals(name, "Cookie");
-}
-
-static string GetURLPart(CURLURLHandle &url, CURLUPart part, unsigned int flags = 0) {
-	char *value = nullptr;
-	const auto result = curl_url_get(url.Get(), part, &value, flags);
-	unique_ptr<char, decltype(&curl_free)> owned_value(value, curl_free);
-	// Only the zone is optional, extraction failures must not make distinct origins compare equal.
-	if (part == CURLUPART_ZONEID && result == CURLUE_NO_ZONEID) {
-		return string();
+static CURLcode MapRedirectURLResult(CURLUcode result) {
+	if (result == CURLUE_OK) {
+		return CURLE_OK;
 	}
-	if (result == CURLUE_OUT_OF_MEMORY) {
-		throw OutOfMemoryException("Failed to read curl URL component");
-	}
-	if (result != CURLUE_OK || !owned_value) {
-		throw IOException("Failed to read curl URL component: %s", curl_url_strerror(result));
-	}
-	return string(owned_value.get());
-}
-
-// Include the IPv6 zone so link-local addresses on different interfaces are distinct origins.
-static bool SameOrigin(CURLURLHandle &lhs, CURLURLHandle &rhs) {
-	return StringUtil::CIEquals(GetURLPart(lhs, CURLUPART_SCHEME), GetURLPart(rhs, CURLUPART_SCHEME)) &&
-	       StringUtil::CIEquals(GetURLPart(lhs, CURLUPART_HOST), GetURLPart(rhs, CURLUPART_HOST)) &&
-	       GetURLPart(lhs, CURLUPART_ZONEID) == GetURLPart(rhs, CURLUPART_ZONEID) &&
-	       GetURLPart(lhs, CURLUPART_PORT, CURLU_DEFAULT_PORT) == GetURLPart(rhs, CURLUPART_PORT, CURLU_DEFAULT_PORT);
-}
-
-static CURLcode ParseRedirectURL(CURLURLHandle &url, const char *redirect_url) {
-	auto result =
-	    curl_url_set(url.Get(), CURLUPART_URL, redirect_url, CURLU_PATH_AS_IS | CURLU_ALLOW_SPACE | CURLU_URLENCODE);
-	if (result != CURLUE_OK) {
-		// Return URL failures through core's retry and error policy, like failed transfers.
-		return result == CURLUE_UNSUPPORTED_SCHEME ? CURLE_UNSUPPORTED_PROTOCOL
-		       : result == CURLUE_OUT_OF_MEMORY    ? CURLE_OUT_OF_MEMORY
-		                                           : CURLE_URL_MALFORMAT;
-	}
-	const auto scheme = GetURLPart(url, CURLUPART_SCHEME);
-	if (!StringUtil::CIEquals(scheme, "http") && !StringUtil::CIEquals(scheme, "https")) {
-		return CURLE_UNSUPPORTED_PROTOCOL;
-	}
-	return CURLE_OK;
+	// Return URL failures through core's retry and error policy, like failed transfers.
+	return result == CURLUE_UNSUPPORTED_SCHEME ? CURLE_UNSUPPORTED_PROTOCOL
+	       : result == CURLUE_OUT_OF_MEMORY    ? CURLE_OUT_OF_MEMORY
+	                                           : CURLE_URL_MALFORMAT;
 }
 
 static bool TryReadCurlHeaderToken(CURL *curl, const char *name, const char *token, bool &found) {
@@ -443,7 +383,7 @@ private:
 				    !redirect_url) {
 					return false;
 				}
-				result = ParseRedirectURL(url, redirect_url);
+				result = MapRedirectURLResult(ParseCurlRedirectURL(url, redirect_url));
 				return result == CURLE_OK;
 			}
 
@@ -459,10 +399,7 @@ private:
 				return false;
 			}
 			// Keep lookup failures as transfer errors, never turn an aborted 3xx into terminal success.
-			result = ParseRedirectURL(url, effective_url);
-			if (result == CURLE_OK) {
-				result = ParseRedirectURL(url, location.c_str());
-			}
+			result = MapRedirectURLResult(ResolveCurlRedirectURL(url, effective_url, location.c_str()));
 			return result == CURLE_OK;
 		}
 
@@ -713,10 +650,7 @@ private:
 
 public:
 	HTTPFSCurlClient(HTTPFSParams &http_params, const string &proto_host_port) : HTTPClient(proto_host_port) {
-		auto result = curl_url_set(curl_base_url.Get(), CURLUPART_URL, proto_host_port.c_str(), 0);
-		if (result != CURLUE_OK) {
-			throw IOException("Failed to initialize curl URL: %s", curl_url_strerror(result));
-		}
+		SetCurlBaseURL(curl_base_url, proto_host_port);
 		Initialize(http_params);
 	}
 	~HTTPFSCurlClient() override {
@@ -758,7 +692,7 @@ public:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 			curl->SetOption(CURLOPT_NOBODY, 0L);
 			curl->SetOption(CURLOPT_HTTPGET, 1L);
@@ -785,7 +719,7 @@ public:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 			// Perform HEAD request instead of GET
 			curl->SetOption(CURLOPT_NOBODY, 1L);
@@ -812,7 +746,7 @@ public:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -837,7 +771,7 @@ public:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -872,7 +806,7 @@ public:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -972,7 +906,7 @@ private:
 
 		{
 			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
+			SetCurlRequestURL(url, info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -990,17 +924,15 @@ private:
 	// Follow redirects here so every method uses the same status, header and origin policy.
 	// Curl still owns authentication resends and 417 handling within each transfer.
 	unique_ptr<HTTPResponse> ExecuteRequest(BaseRequest &info, CURLURLHandle &origin_url,
-	                                        const string &content_type = string()) {
+	                                        const string &fallback_content_type = string()) {
 		unique_ptr<CURLURLHandle> hop_url;
 		CURLRequestHeaders hop_headers;
 		// Detach callbacks before cleanup can discard the handle, then release borrowed hop data.
 		RequestOptionsGuard request_options(*this);
 		ResponseTransferState transfer(*this, info);
-		const bool is_post = info.type == RequestType::POST_REQUEST;
-		const bool has_body =
-		    is_post || info.type == RequestType::PUT_REQUEST || info.type == RequestType::PATCH_REQUEST;
+		const auto request_type = info.type;
+		const bool has_body = HTTPRedirectHasBody(request_type);
 		bool as_get = false;
-		bool cross_origin = false;
 		bool at_origin = true;
 		CURLcode res;
 		for (idx_t hop = 0;; hop++) {
@@ -1010,20 +942,21 @@ private:
 				break;
 			}
 			const auto response_code = curl->GetResponseCode();
-			const bool switch_to_get =
-			    has_body && (response_code == 303 || (is_post && (response_code == 301 || response_code == 302)));
+			const bool switch_to_get = HTTPRedirectSwitchesToGet(request_type, response_code);
 			auto next_url = make_uniq<CURLURLHandle>();
 			if (!transfer.ResolveRedirectURL(*next_url, res)) {
 				break;
 			}
-			// Once stripped, HTTP credentials stay absent even on a return to the original origin.
-			const bool next_at_origin = SameOrigin(origin_url, *next_url);
-			const bool next_cross_origin = cross_origin || !next_at_origin;
+			const bool next_at_origin = SameCurlOrigin(origin_url, *next_url);
 			const bool next_as_get = as_get || switch_to_get;
-			if (next_cross_origin && !cross_origin) {
-				// bearer auth is handle state, not a replayed header: silence it for the remaining hops
-				curl->SetOption(CURLOPT_XOAUTH2_BEARER, nullptr);
-				curl->SetOption(CURLOPT_HTTPAUTH, CURLAUTH_NONE);
+			if (next_at_origin != at_origin) {
+				// Configured bearer auth has the same origin scope as a custom Authorization header.
+				if (next_at_origin) {
+					RestoreCredentialOptions();
+				} else {
+					curl->SetOption(CURLOPT_XOAUTH2_BEARER, nullptr);
+					curl->SetOption(CURLOPT_HTTPAUTH, CURLAUTH_NONE);
+				}
 			}
 			if (next_as_get && !as_get) {
 				curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
@@ -1032,29 +965,22 @@ private:
 				// Clearing POSTFIELDS selects POST, so pick GET explicitly.
 				curl->SetOption(CURLOPT_HTTPGET, 1L);
 			}
-			if (next_as_get != as_get || next_cross_origin != cross_origin || next_at_origin != at_origin) {
+			if (next_at_origin != at_origin) {
 				CURLRequestHeaders next_headers;
 				for (auto &entry : info.headers) {
-					if (next_as_get && IsBodyHeader(entry.first)) {
-						continue;
-					}
-					if (next_cross_origin && IsCredentialHeader(entry.first)) {
-						continue;
-					}
-					// A custom Host only applies at the original origin, including a return there.
-					if (!next_at_origin && StringUtil::CIEquals(entry.first, "Host")) {
+					if (!KeepHTTPRedirectHeader(entry.first, next_at_origin)) {
 						continue;
 					}
 					next_headers.Add(entry.first, entry.second);
 				}
-				if (has_body && !next_as_get && !info.headers.HasHeader("Content-Type")) {
-					next_headers.Add("Content-Type: " + content_type);
+				// The fallback is a custom curl header too, retained even when the body is dropped.
+				if (has_body && !info.headers.HasHeader("Content-Type")) {
+					next_headers.Add("Content-Type: " + fallback_content_type);
 				}
 				curl->SetOption(CURLOPT_HTTPHEADER, next_headers.Get());
 				hop_headers = std::move(next_headers);
 			}
 			as_get = next_as_get;
-			cross_origin = next_cross_origin;
 			at_origin = next_at_origin;
 			// install the next hop before the move below frees the previous hop's handle, which the
 			// option still references until then
@@ -1064,7 +990,7 @@ private:
 		return transfer.Finish(res);
 	}
 
-	// Restore the configured bearer options for direct reuse after a cross-origin redirect.
+	// Restore configured bearer auth on return to the original origin and before direct reuse.
 	void RestoreCredentialOptions() {
 		if (bearer_token.empty()) {
 			curl->SetOption(CURLOPT_XOAUTH2_BEARER, nullptr);
@@ -1072,15 +998,6 @@ private:
 		} else {
 			curl->SetOption(CURLOPT_XOAUTH2_BEARER, bearer_token.c_str());
 			curl->SetOption(CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
-		}
-	}
-
-	static void SetRequestURL(CURLURLHandle &url, const string &request_url, const string &request_path) {
-		// A leading '//' is a network-path reference to the URL API, so set the complete URL in that case.
-		const auto &url_part = StringUtil::StartsWith(request_path, "//") ? request_url : request_path;
-		auto result = curl_url_set(url.Get(), CURLUPART_URL, url_part.c_str(), CURLU_PATH_AS_IS);
-		if (result != CURLUE_OK) {
-			throw IOException("Failed to construct curl request URL: %s", curl_url_strerror(result));
 		}
 	}
 

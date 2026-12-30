@@ -4,6 +4,7 @@
 #include <curl/curl.h>
 #include <utility>
 
+#include "http/curl_url.hpp"
 #include "http/httpfs_client.hpp"
 
 namespace duckdb {
@@ -16,26 +17,6 @@ class HTTPFSCurlClient;
 //! Returns the CURLOPT_SSLVERSION value that pins the minimum TLS version to 1.2,
 //! leaving the maximum at curl's default. Exposed for unit testing.
 long GetCurlMinTLSVersion(); // NOLINT(google-runtime-int): curl option values are long
-
-class CURLURLHandle {
-private:
-	explicit CURLURLHandle(CURLU *handle_p);
-
-public:
-	CURLURLHandle();
-	CURLURLHandle(const CURLURLHandle &other);
-	~CURLURLHandle();
-
-	CURLURLHandle &operator=(const CURLURLHandle &) = delete;
-
-public:
-	CURLU *Get() {
-		return handle;
-	}
-
-private:
-	CURLU *handle;
-};
 
 class CURLHandle {
 private:
