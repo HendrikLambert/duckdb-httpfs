@@ -9,12 +9,12 @@ namespace duckdb {
 
 class HTTPFSClient : public HTTPClient {
 private:
-	class GetTransferState {
+	class ResponseTransferState {
 	private:
 		enum class DeliveryState : uint8_t { AWAITING_HEADERS, BODY, STOPPED };
 
 	public:
-		GetTransferState(HTTPFSClient &client_p, GetRequestInfo &request_p)
+		ResponseTransferState(HTTPFSClient &client_p, BaseRequest &request_p)
 		    : client(client_p), request(request_p), request_monotonic_start(TimePoint::Tick()) {
 		}
 
@@ -47,7 +47,14 @@ private:
 				return request.FinalizeResponse(client.ClassifyRequestError(result.error()),
 				                                HTTPFSUtil::DescribeRequestError(to_string(result.error()), os_errno));
 			}
-			return request.FinalizeResponse();
+			auto response = request.FinalizeResponse();
+			// Normalized consumer cancellation is not a completed native response.
+			if (result.error() == duckdb_httplib_openssl::Error::Success) {
+				for (auto &entry : result->trailers) {
+					response->headers.Append(entry.first, entry.second);
+				}
+			}
+			return response;
 		}
 
 	private:
@@ -63,7 +70,7 @@ private:
 
 	private:
 		HTTPFSClient &client;
-		GetRequestInfo &request;
+		BaseRequest &request;
 		const TimePoint request_monotonic_start;
 		idx_t total_bytes = 0;
 		bool first_chunk = true;
@@ -154,7 +161,7 @@ public:
 			state->RecordRequest(RequestType::GET_REQUEST);
 		}
 		auto headers = TransformHeaders(info.headers);
-		GetTransferState transfer(*this, info);
+		ResponseTransferState transfer(*this, info);
 		auto result = client->Get(
 		    info.path.c_str(), headers,
 		    [&](const duckdb_httplib_openssl::Response &response) { return transfer.HandleResponse(response); },
