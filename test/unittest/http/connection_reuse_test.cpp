@@ -3594,6 +3594,113 @@ TEST_CASE("HTTP clients send session headers once", "[httpfs][headers]") {
 	}
 }
 
+TEST_CASE("Httplib requests retain initialized authentication and user agent", "[httpfs][httplib-config]") {
+	for (bool direct : {true, false}) {
+		for (bool destroy_source : {false, true}) {
+			DYNAMIC_SECTION("direct=" << direct << " destroy_source=" << destroy_source) {
+				MockS3Server server {MockS3ServerConfig()};
+				HTTPFSUtil http_util;
+				auto source = make_uniq<HTTPFSParams>(http_util);
+				source->bearer_token = "initialized-token";
+				source->user_agent = "initialized-agent";
+				source->state = make_shared_ptr<HTTPState>();
+				weak_ptr<HTTPState> initialized_state(source->state);
+				auto client = http_util.InitializeClient(*source, "http://" + server.Endpoint());
+				source->state.reset();
+				source->bearer_token = "mutated-token";
+				source->user_agent = "mutated-agent";
+				HTTPFSParams replacement(http_util);
+				replacement.user_agent = "request-agent";
+				if (destroy_source) {
+					source.reset();
+				}
+				REQUIRE_FALSE(initialized_state.expired());
+				auto &params = source ? *source : replacement;
+				GetRequestInfo get(server.HTTPPath(), {}, params);
+				HeadRequestInfo head(server.HTTPPath(), {}, params);
+				for (auto &request : {reference<BaseRequest>(get), reference<BaseRequest>(head)}) {
+					// An existing client bypasses initialization on both paths.
+					auto response = direct ? client->Request(request) : http_util.Request(request, client);
+					REQUIRE(response);
+					REQUIRE(response->Success());
+				}
+				auto observations = server.Observations();
+				REQUIRE(observations.size() == 2);
+				for (auto &observation : observations) {
+					REQUIRE(MockS3HeaderValues(observation, "Authorization") ==
+					        vector<string> {"Bearer initialized-token"});
+					REQUIRE(MockS3HeaderValues(observation, "User-Agent") == vector<string> {"initialized-agent"});
+				}
+				REQUIRE(observations[0].remote_port != 0);
+				REQUIRE(observations[0].remote_port == observations[1].remote_port);
+				auto counters = initialized_state.lock()->GetCounters();
+				REQUIRE(counters.get_count == 1);
+				REQUIRE(counters.head_count == 1);
+				client->Cleanup();
+				REQUIRE(initialized_state.expired());
+			}
+		}
+	}
+}
+
+TEST_CASE("Httplib initialization refreshes and clears request settings without reconnecting",
+          "[httpfs][httplib-config][connection-cache]") {
+	MockS3Server server {MockS3ServerConfig()};
+	HTTPFSUtil http_util;
+	HTTPFSParams params(http_util);
+	params.bearer_token = "first-token";
+	params.user_agent = "first-agent";
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	auto request = [&](const HTTPHeaders &headers = {}) {
+		HeadRequestInfo info(server.HTTPPath(), headers, params);
+		auto response = client->Request(info);
+		REQUIRE(response);
+		REQUIRE(response->Success());
+	};
+	request();
+	params.bearer_token = "second-token";
+	params.user_agent = "second-agent";
+	REQUIRE(client->CanReuse(params));
+	client->Initialize(params);
+	request();
+	HTTPHeaders headers;
+	headers.InsertIfAbsent("User-Agent", "caller-agent");
+	request(headers);
+	params.bearer_token.clear();
+	params.user_agent.clear();
+	client->Initialize(params);
+	request();
+	params.bearer_token = "cleanup-token";
+	params.user_agent = "cleanup-agent";
+	client->Initialize(params);
+	request();
+	client->Cleanup();
+	request();
+	client->Initialize(params);
+	request();
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 7);
+	const vector<string> tokens {"first-token",  "second-token", "second-token", "", "cleanup-token", "",
+	                             "cleanup-token"};
+	const vector<string> agents {"first-agent",  "second-agent", "caller-agent", "", "cleanup-agent", "",
+	                             "cleanup-agent"};
+	REQUIRE(observations[0].remote_port != 0);
+	for (idx_t i = 0; i < observations.size(); i++) {
+		auto &observation = observations[i];
+		REQUIRE(observation.remote_port == observations[0].remote_port);
+		REQUIRE(MockS3HeaderValues(observation, "Authorization") ==
+		        (tokens[i].empty() ? vector<string> {} : vector<string> {"Bearer " + tokens[i]}));
+		auto user_agents = MockS3HeaderValues(observation, "User-Agent");
+		if (agents[i].empty()) {
+			// With no configured agent, httplib supplies its native default.
+			REQUIRE(user_agents.size() == 1);
+			REQUIRE(StringUtil::StartsWith(user_agents[0], "cpp-httplib/"));
+		} else {
+			REQUIRE(user_agents == vector<string> {agents[i]});
+		}
+	}
+}
+
 TEST_CASE("HTTP PUT respects explicit Content-Type and retains the fallback", "[httpfs][headers][content-type]") {
 	HTTPFSUtil httplib_util;
 	HTTPFSCurlUtil curl_util;
@@ -3741,8 +3848,10 @@ TEST_CASE("HTTP clients isolate request credentials across connections",
 			auto &first_params = first_session.Parameters().Cast<HTTPFSParams>();
 			auto &second_params = second_session.Parameters().Cast<HTTPFSParams>();
 			first_params.bearer_token = "first-token";
+			first_params.user_agent = "first-agent";
 			first_params.extra_headers["X-Connection"] = "first";
 			second_params.bearer_token = "second-token";
+			second_params.user_agent = "second-agent";
 			second_params.extra_headers["X-Connection"] = "second";
 			REQUIRE(first_params.GetTransportReuseDomain() == second_params.GetTransportReuseDomain());
 			auto request = [&](HTTPTransportManager::Session &session) {
@@ -3756,6 +3865,7 @@ TEST_CASE("HTTP clients isolate request credentials across connections",
 			request(first_session);
 			request(second_session);
 			second_params.bearer_token.clear();
+			second_params.user_agent.clear();
 			second_params.extra_headers.clear();
 			request(second_session);
 			request(first_session);
@@ -3765,6 +3875,10 @@ TEST_CASE("HTTP clients isolate request credentials across connections",
 			REQUIRE(MockS3HeaderValues(observations[1], "Authorization") == vector<string> {"Bearer second-token"});
 			REQUIRE(MockS3HeaderValues(observations[2], "Authorization").empty());
 			REQUIRE(MockS3HeaderValues(observations[3], "Authorization") == vector<string> {"Bearer first-token"});
+			REQUIRE(MockS3HeaderValues(observations[0], "User-Agent") == vector<string> {"first-agent"});
+			REQUIRE(MockS3HeaderValues(observations[1], "User-Agent") == vector<string> {"second-agent"});
+			REQUIRE(MockS3HeaderValues(observations[2], "User-Agent") != vector<string> {"second-agent"});
+			REQUIRE(MockS3HeaderValues(observations[3], "User-Agent") == vector<string> {"first-agent"});
 			REQUIRE(MockS3HeaderValues(observations[0], "X-Connection") == vector<string> {"first"});
 			REQUIRE(MockS3HeaderValues(observations[1], "X-Connection") == vector<string> {"second"});
 			REQUIRE(MockS3HeaderValues(observations[2], "X-Connection").empty());

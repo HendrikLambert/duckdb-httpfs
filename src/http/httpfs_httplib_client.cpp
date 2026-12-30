@@ -9,6 +9,53 @@ namespace duckdb {
 
 class HTTPFSClient : public HTTPClient {
 private:
+	struct InitializedConfig {
+		explicit InitializedConfig(const HTTPFSParams &params)
+		    : follow_location(params.follow_location), keep_alive(params.keep_alive),
+		      verify_server_certificate(params.VerifyServerCertificate()), timeout(NumericCast<time_t>(params.timeout)),
+		      timeout_usec(NumericCast<time_t>(params.timeout_usec)), proxy(params.http_proxy),
+		      proxy_port(proxy.empty() ? -1 : NumericCast<int>(params.http_proxy_port)),
+		      proxy_username(params.http_proxy_username),
+		      proxy_password(proxy_username.empty() ? string() : params.http_proxy_password),
+		      bearer_token(params.bearer_token), user_agent(params.user_agent) {
+		}
+
+		void Apply(duckdb_httplib_openssl::Client &client, bool connection_changed) const {
+			client.set_follow_location(follow_location);
+			client.set_keep_alive(keep_alive);
+			// Reinstalling unchanged trust or proxy settings would invalidate the pooled connection.
+			if (connection_changed) {
+				if (ca_bundle) {
+					client.set_ca_cert_store(
+					    duckdb_httplib_openssl::tls::create_ca_store(ca_bundle->data(), ca_bundle->size()));
+				} else {
+					client.set_ca_cert_path("");
+				}
+				client.set_proxy(proxy, proxy_port);
+			}
+			client.enable_server_certificate_verification(verify_server_certificate);
+			client.set_write_timeout(timeout, timeout_usec);
+			client.set_read_timeout(timeout, timeout_usec);
+			client.set_connection_timeout(timeout, timeout_usec);
+			client.set_decompress(false);
+			client.set_bearer_token_auth(bearer_token.c_str());
+			client.set_proxy_basic_auth(proxy_username, proxy_password);
+		}
+
+		bool follow_location;
+		bool keep_alive;
+		bool verify_server_certificate;
+		time_t timeout;
+		time_t timeout_usec;
+		string proxy;
+		int32_t proxy_port;
+		string proxy_username;
+		string proxy_password;
+		string bearer_token;
+		string user_agent;
+		shared_ptr<const string> ca_bundle;
+	};
+
 	class ResponseTransferState {
 	private:
 		enum class DeliveryState : uint8_t { AWAITING_HEADERS, BODY, STOPPED };
@@ -93,45 +140,18 @@ public:
 		if (transport_reuse_domain.IsValid() && connection_changed) {
 			client = make_uniq<duckdb_httplib_openssl::Client>(GetBaseUrl());
 		}
-		client->set_follow_location(http_params.follow_location);
-		client->set_keep_alive(http_params.keep_alive);
-		// Reinstalling unchanged trust would invalidate the pooled TLS connection.
+		auto new_config = make_uniq<InitializedConfig>(http_params);
 		if (connection_changed) {
-			// the bundle is read through the database's file system and handed over in memory
-			shared_ptr<const string> bundle;
-			if (http_params.VerifyServerCertificate() && HTTPFSUtil::IsSecureConnection(GetBaseUrl())) {
-				bundle = http_params.http_util.Cast<HTTPFSUtil>().GetCertificateBundle(http_params.ca_cert_file);
+			// The bundle is read through the database's file system only for a verified HTTPS base URL.
+			if (new_config->verify_server_certificate && HTTPFSUtil::IsSecureConnection(GetBaseUrl())) {
+				new_config->ca_bundle =
+				    http_params.http_util.Cast<HTTPFSUtil>().GetCertificateBundle(http_params.ca_cert_file);
 			}
-			if (bundle) {
-				client->set_ca_cert_store(duckdb_httplib_openssl::tls::create_ca_store(bundle->data(), bundle->size()));
-			} else {
-				client->set_ca_cert_path("");
-			}
-		}
-		client->enable_server_certificate_verification(http_params.VerifyServerCertificate());
-		client->set_write_timeout(NumericCast<time_t>(http_params.timeout),
-		                          NumericCast<time_t>(http_params.timeout_usec));
-		client->set_read_timeout(NumericCast<time_t>(http_params.timeout),
-		                         NumericCast<time_t>(http_params.timeout_usec));
-		client->set_connection_timeout(NumericCast<time_t>(http_params.timeout),
-		                               NumericCast<time_t>(http_params.timeout_usec));
-		client->set_decompress(false);
-		if (!http_params.bearer_token.empty()) {
-			client->set_bearer_token_auth(http_params.bearer_token.c_str());
 		} else {
-			client->set_bearer_token_auth("");
+			new_config->ca_bundle = config->ca_bundle;
 		}
-
-		if (connection_changed && !http_params.http_proxy.empty()) {
-			client->set_proxy(http_params.http_proxy, NumericCast<int>(http_params.http_proxy_port));
-		} else if (connection_changed) {
-			client->set_proxy("", -1);
-		}
-		if (!http_params.http_proxy_username.empty()) {
-			client->set_proxy_basic_auth(http_params.http_proxy_username, http_params.http_proxy_password);
-		} else {
-			client->set_proxy_basic_auth("", "");
-		}
+		new_config->Apply(*client, connection_changed);
+		config = std::move(new_config);
 		state = http_params.state;
 		transport_reuse_domain = new_reuse_domain;
 	}
@@ -147,16 +167,21 @@ public:
 		client->set_bearer_token_auth("");
 		client->set_proxy_basic_auth("", "");
 		client->set_ca_cert_path("");
+		config->bearer_token.clear();
+		config->proxy_username.clear();
+		config->proxy_password.clear();
+		config->user_agent.clear();
+		// The native TLS store survives cleanup, retain its owned bundle too.
 	}
 
-	static void AddUserAgentIfAvailable(HTTPFSParams &http_params, HTTPHeaders &header_map) {
-		if (!http_params.user_agent.empty()) {
-			header_map.InsertIfAbsent("User-Agent", http_params.user_agent);
+	void AddUserAgentIfAvailable(HTTPHeaders &header_map) const {
+		if (!config->user_agent.empty()) {
+			header_map.InsertIfAbsent("User-Agent", config->user_agent);
 		}
 	}
 
 	unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		AddUserAgentIfAvailable(info.headers);
 		if (state) {
 			state->RecordRequest(RequestType::GET_REQUEST);
 		}
@@ -174,7 +199,7 @@ public:
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
 		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		AddUserAgentIfAvailable(info.headers);
 		if (state) {
 			state->RecordRequest(RequestType::HEAD_REQUEST);
 		}
@@ -184,7 +209,7 @@ public:
 
 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
 		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		AddUserAgentIfAvailable(info.headers);
 		if (state) {
 			state->RecordRequest(RequestType::DELETE_REQUEST);
 		}
@@ -208,7 +233,7 @@ public:
 
 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
 		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		AddUserAgentIfAvailable(info.headers);
 		if (state) {
 			state->RecordRequest(RequestType::POST_REQUEST);
 			state->RecordBytesSent(info.buffer_in_len);
@@ -256,7 +281,7 @@ private:
 	unique_ptr<HTTPResponse> SendBodyRequest(BaseRequest &info, const_data_ptr_t buffer_in, idx_t buffer_in_len,
 	                                         const string &request_content_type, bool is_patch) {
 		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		AddUserAgentIfAvailable(info.headers);
 		if (state) {
 			state->RecordRequest(info.type);
 			state->RecordBytesSent(buffer_in_len);
@@ -340,7 +365,8 @@ private:
 
 private:
 	unique_ptr<duckdb_httplib_openssl::Client> client;
-	optional_ptr<HTTPState> state;
+	unique_ptr<InitializedConfig> config;
+	shared_ptr<HTTPState> state;
 	//! Reuse domain used to configure the current connection.
 	optional_idx transport_reuse_domain;
 };
