@@ -3,7 +3,7 @@
 
 #include "http/http_test_helper.hpp"
 #include "http/http_metadata_cache.hpp"
-#include "http/curl_url.hpp"
+#include "http/url_handle.hpp"
 #include "http/http_redirect.hpp"
 #include "http/http_request_session.hpp"
 #include "http/http_state.hpp"
@@ -1719,8 +1719,9 @@ TEST_CASE("Curl POST delivers headers before streamed or buffered bodies", "[htt
 	CHECK(observations[1].body_digest == MockS3DigestBody(followup_payload));
 }
 
-TEST_CASE("Curl POST consumer stops and exceptions restore direct client callbacks",
-          "[httpfs][curl][post-response-delivery]") {
+TEST_CASE("HTTP POST consumer stops and exceptions restore direct client callbacks",
+          "[httpfs][post-response-delivery]") {
+	const auto use_curl = GENERATE(false, true);
 	const auto throw_in_callback = GENERATE(false, true);
 	CAPTURE(throw_in_callback);
 	MockS3ServerConfig config;
@@ -1730,7 +1731,10 @@ TEST_CASE("Curl POST consumer stops and exceptions restore direct client callbac
 	                        "<InitiateMultipartUploadResult><UploadId>" +
 	                        config.upload.upload_id + "</UploadId></InitiateMultipartUploadResult>";
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 1;
 	params.retry_wait_ms = 0;
@@ -1872,8 +1876,9 @@ TEST_CASE("Curl POST preserves partial delivery errors and supports request reus
 	}
 }
 
-TEST_CASE("Curl shared redirects preserve method policy and original request delivery",
-          "[httpfs][curl][shared-redirect-loop][redirect-method-policy]") {
+TEST_CASE("HTTP shared redirects preserve method policy and original request delivery",
+          "[httpfs][shared-redirect-loop][redirect-method-policy]") {
+	const auto use_curl = GENERATE(false, true);
 	const string method = GENERATE("GET", "HEAD", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
 	const auto status = GENERATE(301, 302, 303, 307, 308);
 	const auto explicit_content_type = GENERATE(false, true);
@@ -1903,7 +1908,10 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 	config.auth.response_headers = {{"Location", target.HTTPPath() + "?uploads="}, {"X-Intermediate", "redirect"}};
 	config.http_response.options_body = "unused";
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	params.timeout = 5;
@@ -1919,6 +1927,9 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 			headers.Set("cOnTeNt-TyPe", "application/caller");
 		}
 	}
+	params.state = make_shared_ptr<HTTPState>();
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	params.follow_location = false;
 	const auto url = server.HTTPPath() + "?uploads=";
 	WithRedirectRequest(method, url, headers, params, payload, [&](BaseRequest &request) {
 		const auto original_type = request.type;
@@ -1948,7 +1959,7 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 			};
 			return HTTPResponseAction::CONTINUE;
 		};
-		auto response = http_util.Request(request);
+		auto response = http_util.Request(request, client);
 		REQUIRE(response);
 		CHECK_FALSE(response->HasRequestError());
 		CHECK(response->status == HTTPStatusCode::OK_200);
@@ -1961,6 +1972,7 @@ TEST_CASE("Curl shared redirects preserve method policy and original request del
 		}
 		CHECK(content == expected);
 		CHECK(request.bytes_received == expected.size());
+		CHECK(params.state->GetCounters().total_bytes_received == expected.size());
 		CHECK(request.type == original_type);
 		CHECK(request.url == url);
 		CHECK(request.path == original_path);
@@ -2365,8 +2377,9 @@ TEST_CASE("Curl closing redirects do not bypass malformed Content-Length",
 	CHECK_FALSE(server.DestinationSeen());
 }
 
-TEST_CASE("Curl shared redirects withhold origin credentials off origin and restore bearer on direct reuse",
-          "[httpfs][curl][shared-redirect-loop][redirect-credentials][redirect-host]") {
+TEST_CASE("HTTP shared redirects withhold origin credentials off origin and restore bearer on direct reuse",
+          "[httpfs][shared-redirect-loop][redirect-credentials][redirect-host]") {
+	const auto use_curl = GENERATE(false, true);
 	enum class Failure { NONE, MALFORMED_LOCATION, CALLBACK_EXCEPTION };
 	const auto explicit_authorization = GENERATE(false, true);
 	const auto failure = GENERATE(Failure::NONE, Failure::MALFORMED_LOCATION, Failure::CALLBACK_EXCEPTION);
@@ -2390,7 +2403,10 @@ TEST_CASE("Curl shared redirects withhold origin credentials off origin and rest
 	config.auth.stale_status = 307;
 	config.auth.response_headers = {{"Location", target.HTTPPath()}};
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	params.timeout = 5;
@@ -2468,15 +2484,16 @@ TEST_CASE("Curl shared redirects withhold origin credentials off origin and rest
 	}
 }
 
-TEST_CASE("Curl redirects restore origin credentials and Host without restoring the dropped body",
-          "[httpfs][curl][shared-redirect-loop][redirect-credentials][redirect-host][redirect-native-control]") {
+TEST_CASE("HTTP redirects restore origin credentials and Host without restoring the dropped body",
+          "[httpfs][shared-redirect-loop][redirect-credentials][redirect-host][redirect-native-control]") {
 	const auto explicit_authorization = GENERATE(false, true);
 	const auto cross_origin = GENERATE(false, true);
-	const auto native_follow = GENERATE(false, true);
+	const string backend = GENERATE("httplib", "curl", "native curl");
+	const bool native_follow = backend == "native curl";
 	const auto explicit_content_type = GENERATE(false, true);
 	const auto status = GENERATE(302, 303);
 	const string content_type = explicit_content_type ? "application/caller" : "application/octet-stream";
-	CAPTURE(explicit_authorization, cross_origin, native_follow, explicit_content_type, status);
+	CAPTURE(explicit_authorization, cross_origin, backend, explicit_content_type, status);
 	unique_ptr<MockS3Server> target;
 	ClosingRedirectServer server(status, ClosingRedirectFraming::CONTENT_LENGTH, false, false,
 	                             [&](const string &destination) {
@@ -2489,7 +2506,9 @@ TEST_CASE("Curl redirects restore origin credentials and Host without restoring 
 		                             target = make_uniq<MockS3Server>(std::move(config));
 		                             return target->HTTPPath();
 	                             });
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = backend == "httplib" ? httplib_util : curl_util;
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	params.timeout = 5;
@@ -2616,8 +2635,66 @@ TEST_CASE("Curl redirects restore origin credentials and Host without restoring 
 	}
 }
 
-TEST_CASE("Curl shared redirects encode spaces in absolute Location queries",
-          "[httpfs][curl][shared-redirect-loop][redirect-query-space]") {
+TEST_CASE("Httplib initial targets retain native path and query encoding", "[httpfs][httplib-initial-encoding]") {
+	const auto network_path = GENERATE(false, true);
+	const auto with_query = GENERATE(false, true);
+	CAPTURE(network_path, with_query);
+	MockS3ServerConfig config;
+	config.object.bucket = network_path ? "" : "initial";
+	config.object.key = "a b";
+	MockS3Server server(std::move(config));
+	HTTPFSUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	const string query = with_query ? "?flag&flag=&dup=1&dup=1&value=a%2fb%20c%25 d" : "";
+	GetRequestInfo request(server.HTTPPath() + query + "#not-on-wire", {}, params);
+	auto response = client->Request(request);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	CHECK(response->body == server.ObjectData());
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 1);
+	const string expected_path = network_path ? "//a%20b" : "/initial/a%20b";
+	const string expected_query = with_query ? "?flag&flag=&dup=1&dup=1&value=a/b+c%25+d" : "";
+	CHECK(observations[0].target == expected_path + expected_query);
+}
+
+TEST_CASE("Httplib reused requests clear received bytes before malformed redirects",
+          "[httpfs][httplib-redirect-reuse]") {
+	MockS3ServerConfig config;
+	config.auth.stale_authorization = "Bearer redirect";
+	config.auth.refresh_target = MockS3RefreshTarget::FULL_GET;
+	config.auth.stale_status = 307;
+	config.auth.response_headers = {{"Location", "http://[invalid-ipv6]/file"}};
+	MockS3Server server(std::move(config));
+	HTTPFSUtil http_util;
+	HTTPFSParams params(http_util);
+	params.retries = 0;
+	params.timeout = 5;
+	params.follow_location = true;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	GetRequestInfo request(server.HTTPPath(), {}, params);
+	auto response = client->Request(request);
+	REQUIRE(response);
+	REQUIRE(response->Success());
+	REQUIRE(request.bytes_received == server.ObjectData().size());
+	request.headers.Set("Authorization", "Bearer redirect");
+	response = client->Request(request);
+	REQUIRE(response);
+	CHECK(response->HasRequestError());
+	CHECK(response->body.empty());
+	CHECK(request.bytes_received == 0);
+	auto observations = server.Observations();
+	REQUIRE(observations.size() == 2);
+	CHECK(observations[0].status == 200);
+	CHECK(observations[1].status == 307);
+}
+
+TEST_CASE("HTTP shared redirects encode spaces in absolute Location queries",
+          "[httpfs][shared-redirect-loop][redirect-query-space]") {
+	const auto use_curl = GENERATE(false, true);
 	const auto escaped_query = GENERATE(false, true);
 	const string query = escaped_query ? "a%2fb%20c%25 d" : "a b";
 	const string encoded_prefix = escaped_query ? "a%2Fb%20c%25" : "a";
@@ -2629,7 +2706,10 @@ TEST_CASE("Curl shared redirects encode spaces in absolute Location queries",
 	config.full_get.status = 302;
 	config.full_get.response_headers = {{"Location", target.HTTPPath() + "?versionId=" + query}};
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	params.timeout = 5;
@@ -2911,8 +2991,9 @@ TEST_CASE("Curl PUT and PATCH follow curl's informational Location handling",
 	}
 }
 
-TEST_CASE("Curl PUT and PATCH consumer stops and exceptions allow direct client reuse",
-          "[httpfs][curl][put-patch-response-delivery]") {
+TEST_CASE("HTTP PUT and PATCH consumer stops and exceptions allow direct client reuse",
+          "[httpfs][put-patch-response-delivery]") {
+	const auto use_curl = GENERATE(false, true);
 	const auto use_patch = GENERATE(false, true);
 	const auto stop_in_body = GENERATE(false, true);
 	const auto throw_in_callback = GENERATE(false, true);
@@ -2921,7 +3002,10 @@ TEST_CASE("Curl PUT and PATCH consumer stops and exceptions allow direct client 
 	config.upload.object_put.status = 503;
 	config.http_response.object_put_body = "retryable upload response";
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 1;
 	params.retry_wait_ms = 0;
@@ -3010,51 +3094,55 @@ TEST_CASE("Curl URL origins compare scheme host effective port and IPv6 zone", "
 	                            {"http://[fe80::1%25eth0]/", "http://[fe80::1%25eth1]/", false}};
 	for (const auto &entry : cases) {
 		CAPTURE(entry.left, entry.right);
-		CURLURLHandle left;
-		CURLURLHandle right;
-		SetCurlBaseURL(left, entry.left);
-		SetCurlBaseURL(right, entry.right);
-		CHECK(SameCurlOrigin(left, right) == entry.same);
-		CHECK(SameCurlOrigin(right, left) == entry.same);
+		URLHandle left;
+		URLHandle right;
+		left.SetBaseURL(entry.left);
+		right.SetBaseURL(entry.right);
+		CHECK(left.SameOrigin(right) == entry.same);
+		CHECK(right.SameOrigin(left) == entry.same);
 	}
-	CURLURLHandle missing;
-	REQUIRE_THROWS_WITH(SameCurlOrigin(missing, missing), Catch::Contains("Failed to read curl URL component"));
+	URLHandle missing;
+	REQUIRE_THROWS_WITH(missing.SameOrigin(missing), Catch::Contains("Failed to read curl URL component"));
+	REQUIRE_THROWS_WITH(missing.GetPart(CURLUPART_HOST), Catch::Contains("Failed to read curl URL component"));
 }
 
 TEST_CASE("Curl URL helpers preserve initial network paths and resolve redirects", "[httpfs][curl][curl-url]") {
-	auto url_string = [](CURLURLHandle &url) {
-		char *value = nullptr;
-		const auto result = curl_url_get(url.Get(), CURLUPART_URL, &value, 0);
-		unique_ptr<char, decltype(&curl_free)> owned(value, curl_free);
-		REQUIRE(result == CURLUE_OK);
-		REQUIRE(owned);
-		return string(owned.get());
-	};
-	CURLURLHandle initial;
-	SetCurlBaseURL(initial, "http://origin.test");
+	URLHandle initial;
+	initial.SetBaseURL("http://origin.test");
+	CHECK(initial.GetPart(CURLUPART_QUERY).empty());
+	CHECK(initial.GetPart(CURLUPART_ZONEID).empty());
+	CHECK(initial.GetRequestTarget() == "/");
 	const string path = "//other.test/a/../b?value=a%2fb%20c%25";
-	SetCurlRequestURL(initial, "http://origin.test" + path, path);
-	CHECK(url_string(initial) == "http://origin.test" + path);
+	initial.SetRequestURL("http://origin.test" + path, path);
+	CHECK(initial.GetPart(CURLUPART_URL) == "http://origin.test" + path);
+	CHECK(initial.GetRequestTarget() == path);
+	CHECK(initial.GetAuthorityURL() == "http://origin.test/");
 
-	CURLURLHandle redirected;
-	REQUIRE(ResolveCurlRedirectURL(redirected, "http://origin.test/start", "//other.test/destination") == CURLUE_OK);
-	CHECK(url_string(redirected) == "http://other.test/destination");
-	CHECK_FALSE(SameCurlOrigin(initial, redirected));
-	REQUIRE(ResolveCurlRedirectURL(redirected, "http://origin.test/dir/start?old=1", "next?value=a%2fb%20c%25 d") ==
+	URLHandle redirected;
+	REQUIRE(redirected.ResolveRedirectURL("http://origin.test/start", "//other.test/destination") == CURLUE_OK);
+	CHECK(redirected.GetPart(CURLUPART_URL) == "http://other.test/destination");
+	CHECK_FALSE(initial.SameOrigin(redirected));
+	REQUIRE(redirected.ResolveRedirectURL("http://origin.test/dir/start?old=1", "next?value=a%2fb%20c%25 d") ==
 	        CURLUE_OK);
-	const auto resolved = url_string(redirected);
+	const auto resolved = redirected.GetPart(CURLUPART_URL);
 	CHECK((resolved == "http://origin.test/dir/next?value=a%2Fb%20c%25%20d" ||
 	       resolved == "http://origin.test/dir/next?value=a%2Fb%20c%25+d"));
-	CHECK(SameCurlOrigin(initial, redirected));
+	CHECK(initial.SameOrigin(redirected));
 	// CURLU encodes relative paths even without the redirect flags.
-	SetCurlRequestURL(initial, "http://origin.test/a b", "/a b");
-	CHECK(url_string(initial) == "http://origin.test/a%20b");
-	REQUIRE_THROWS_WITH(SetCurlRequestURL(initial, "http://origin.test//a b", "//a b"),
+	initial.SetRequestURL("http://origin.test/a b", "/a b");
+	CHECK(initial.GetPart(CURLUPART_URL) == "http://origin.test/a%20b");
+	REQUIRE_THROWS_WITH(initial.SetRequestURL("http://origin.test//a b", "//a b"),
 	                    Catch::Contains("Failed to construct curl request URL"));
-	REQUIRE(ParseCurlRedirectURL(redirected, "http://origin.test//a b") == CURLUE_OK);
-	CHECK(url_string(redirected) == "http://origin.test//a%20b");
-	CHECK(ParseCurlRedirectURL(redirected, "file:///tmp/redirect") == CURLUE_UNSUPPORTED_SCHEME);
-	CHECK(ParseCurlRedirectURL(redirected, "http://[invalid-ipv6]/file") != CURLUE_OK);
+	REQUIRE(redirected.ParseRedirectURL("http://origin.test//a b") == CURLUE_OK);
+	CHECK(redirected.GetPart(CURLUPART_URL) == "http://origin.test//a%20b");
+	CHECK(redirected.ParseRedirectURL("file:///tmp/redirect") == CURLUE_UNSUPPORTED_SCHEME);
+	CHECK(redirected.ParseRedirectURL("http://[invalid-ipv6]/file") != CURLUE_OK);
+
+	URLHandle scoped;
+	scoped.SetBaseURL("http://user:pass@[fe80::1%25eth0]:8080/path?query=1#fragment");
+	CHECK(scoped.GetAuthorityURL() == "http://user:pass@[fe80::1%25eth0]:8080/");
+	CHECK(scoped.GetRequestTarget() == "/path?query=1");
+	CHECK(scoped.GetPart(CURLUPART_FRAGMENT) == "fragment");
 }
 
 TEST_CASE("HTTP redirect decisions apply the limit only to eligible redirects", "[httpfs][redirect-policy]") {
@@ -3174,8 +3262,9 @@ TEST_CASE("Curl terminal delivery preserves completion and consumer STOP at the 
 	CHECK(observations[0].status == status);
 }
 
-TEST_CASE("Curl shared redirects deliver the terminal response after twenty follows",
-          "[httpfs][curl][shared-redirect-loop][redirect-limit]") {
+TEST_CASE("HTTP shared redirects deliver the terminal response after twenty follows",
+          "[httpfs][shared-redirect-loop][redirect-limit]") {
+	const auto use_curl = GENERATE(false, true);
 	const string method = GENERATE("GET", "HEAD", "DELETE", "OPTIONS", "POST", "GET-with-body", "PUT", "PATCH");
 	CAPTURE(method);
 	MockS3ServerConfig config;
@@ -3187,7 +3276,10 @@ TEST_CASE("Curl shared redirects deliver the terminal response after twenty foll
 	                                       : "<Error><Code>" + config.auth.stale_error_code +
 	                                             "</Code><Message>stale credentials</Message></Error>";
 	MockS3Server server(std::move(config));
-	HTTPFSCurlUtil http_util;
+	HTTPFSUtil httplib_util;
+	HTTPFSCurlUtil curl_util;
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
 	HTTPFSParams params(http_util);
 	params.retries = 0;
 	params.timeout = 5;
@@ -3233,7 +3325,7 @@ TEST_CASE("Curl shared redirects deliver the terminal response after twenty foll
 	}
 }
 
-TEST_CASE("HTTPFS dispatch enforces provider response callback capabilities", "[httpfs][unsupported-callbacks]") {
+TEST_CASE("HTTPFS dispatch supports response callbacks for every method", "[httpfs][all-method-callbacks]") {
 	const auto use_curl = GENERATE(false, true);
 	const auto headers_only = GENERATE(false, true);
 	const auto direct = GENERATE(false, true);
@@ -3309,7 +3401,7 @@ TEST_CASE("HTTPFS dispatch enforces provider response callback capabilities", "[
 			return HTTPResponseAction::CONTINUE;
 		};
 	}
-	if (use_curl) {
+	{
 		auto response = send();
 		REQUIRE(response);
 		REQUIRE(response->Success());
@@ -3326,15 +3418,6 @@ TEST_CASE("HTTPFS dispatch enforces provider response callback capabilities", "[
 		CHECK(server.Observations().back().method == wire_method);
 		CHECK_FALSE(params.state->GetCounters().IsEmpty());
 		CHECK(params.state->GetCounters().total_bytes_received == expected_body.size());
-	} else {
-		CHECK_THROWS_MATCHES(
-		    send(), std::exception,
-		    ExceptionMatches(ExceptionType::NOT_IMPLEMENTED,
-		                     Catch::Equals("HTTPFS response callbacks are not supported for " +
-		                                   string(HTTPFSUtil::GetRequestMethod(request.type)) + " requests")));
-		CHECK(server.Observations().size() == 1);
-		CHECK(callback_calls == 0);
-		CHECK(params.state->GetCounters().IsEmpty());
 	}
 	const auto delivered_calls = callback_calls;
 	request.response_headers_handler = nullptr;
@@ -3344,7 +3427,7 @@ TEST_CASE("HTTPFS dispatch enforces provider response callback capabilities", "[
 	REQUIRE(followup->Success());
 	CHECK(followup->body == expected_body);
 	CHECK(callback_calls == delivered_calls);
-	CHECK(server.Observations().size() == (use_curl ? 3 : 2));
+	CHECK(server.Observations().size() == 3);
 	CHECK(server.Observations().back().method == wire_method);
 }
 
@@ -3594,6 +3677,32 @@ TEST_CASE("HTTP clients send session headers once", "[httpfs][headers]") {
 	}
 }
 
+TEST_CASE("HTTP CA read failures propagate for HTTPS but remain best effort for HTTP", "[httpfs][httplib-config]") {
+	const auto use_curl = GENERATE(false, true);
+	DuckDB db(nullptr);
+	HTTPFSUtil httplib_util(db.instance.get());
+	HTTPFSCurlUtil curl_util(true, db.instance.get());
+	HTTPFSUtil &http_util = use_curl ? curl_util : httplib_util;
+	CAPTURE(http_util.GetName());
+	MockS3Server server {MockS3ServerConfig()};
+	HTTPFSParams params(http_util);
+	params.override_verify_ssl = true;
+	params.verify_ssl = true;
+	params.ca_cert_file = "httpfs-missing-ca-bundle.pem";
+	params.follow_location = false;
+	auto client = http_util.InitializeClient(params, "http://" + server.Endpoint());
+	params.follow_location = true;
+	REQUIRE(client->CanReuse(params));
+	client->Initialize(params);
+	GetRequestInfo request(server.HTTPPath(), {}, params);
+	auto response = client->Request(request);
+	REQUIRE(response);
+	CHECK(response->Success());
+	CHECK(response->body == server.ObjectData());
+	CHECK_THROWS_WITH(http_util.InitializeClient(params, "https://" + server.Endpoint()),
+	                  Catch::Contains("httpfs-missing-ca-bundle.pem"));
+}
+
 TEST_CASE("Httplib requests retain initialized authentication and user agent", "[httpfs][httplib-config]") {
 	for (bool direct : {true, false}) {
 		for (bool destroy_source : {false, true}) {
@@ -3702,15 +3811,20 @@ TEST_CASE("Httplib initialization refreshes and clears request settings without 
 }
 
 TEST_CASE("HTTP PUT respects explicit Content-Type and retains the fallback", "[httpfs][headers][content-type]") {
+	const auto empty_fallback = GENERATE(false, true);
 	HTTPFSUtil httplib_util;
 	HTTPFSCurlUtil curl_util;
 	for (auto &http_util : {reference<HTTPFSUtil>(httplib_util), reference<HTTPFSUtil>(curl_util)}) {
+		if (empty_fallback && &http_util.get() == &curl_util) {
+			continue;
+		}
 		for (bool explicit_header : {false, true}) {
-			DYNAMIC_SECTION(http_util.get().GetName() << " explicit=" << explicit_header) {
+			DYNAMIC_SECTION(http_util.get().GetName()
+			                << " explicit=" << explicit_header << " empty=" << empty_fallback) {
 				MockS3Server server {MockS3ServerConfig()};
 				HTTPFSParams params(http_util);
 				auto client = http_util.get().InitializeClient(params, "http://" + server.Endpoint());
-				const string fallback_type = "application/octet-stream";
+				const string fallback_type = empty_fallback ? "" : "application/octet-stream";
 				HTTPHeaders headers;
 				if (explicit_header) {
 					headers.InsertIfAbsent("cOnTeNt-TyPe", "application/xml");
@@ -3723,8 +3837,10 @@ TEST_CASE("HTTP PUT respects explicit Content-Type and retains the fallback", "[
 				REQUIRE(response->Success());
 				auto observations = server.Observations();
 				REQUIRE(observations.size() == 1);
-				REQUIRE(MockS3HeaderValues(observations[0], "Content-Type") ==
-				        vector<string> {explicit_header ? "application/xml" : fallback_type});
+				const string expected_type = explicit_header  ? "application/xml"
+				                             : empty_fallback ? "text/plain"
+				                                              : fallback_type;
+				REQUIRE(MockS3HeaderValues(observations[0], "Content-Type") == vector<string> {expected_type});
 			}
 		}
 	}

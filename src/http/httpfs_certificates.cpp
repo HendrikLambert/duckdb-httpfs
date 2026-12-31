@@ -38,6 +38,18 @@ static shared_ptr<const string> ReadCertificateBundle(FileSystem &fs, const stri
 	return bundle;
 }
 
+shared_ptr<const string> HTTPFSUtil::GetCertificateBundleForURL(const string &ca_cert_file, const string &url) {
+	if (IsSecureConnection(url)) {
+		return GetCertificateBundle(ca_cert_file);
+	}
+	// Capture trust for a later HTTPS hop, but do not make plain HTTP depend on it.
+	try {
+		return GetCertificateBundle(ca_cert_file);
+	} catch (std::exception &) {
+		return nullptr;
+	}
+}
+
 shared_ptr<const string> HTTPFSUtil::GetCertificateBundle(const string &ca_cert_file) {
 	if (!db) {
 		return nullptr;

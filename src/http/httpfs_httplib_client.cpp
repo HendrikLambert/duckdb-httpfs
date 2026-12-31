@@ -1,5 +1,7 @@
 #include "http/httpfs_client.hpp"
 #include "http/http_state.hpp"
+#include "http/url_handle.hpp"
+#include "http/http_redirect.hpp"
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "httplib.hpp"
 
@@ -20,8 +22,10 @@ private:
 		      bearer_token(params.bearer_token), user_agent(params.user_agent) {
 		}
 
-		void Apply(duckdb_httplib_openssl::Client &client, bool connection_changed) const {
-			client.set_follow_location(follow_location);
+		void Apply(duckdb_httplib_openssl::Client &client, bool connection_changed, bool at_origin = true) const {
+			client.set_follow_location(false);
+			// Initial and redirect targets are already encoded, preserve their escapes on the wire.
+			client.set_path_encode(false);
 			client.set_keep_alive(keep_alive);
 			// Reinstalling unchanged trust or proxy settings would invalidate the pooled connection.
 			if (connection_changed) {
@@ -38,7 +42,7 @@ private:
 			client.set_read_timeout(timeout, timeout_usec);
 			client.set_connection_timeout(timeout, timeout_usec);
 			client.set_decompress(false);
-			client.set_bearer_token_auth(bearer_token.c_str());
+			client.set_bearer_token_auth(at_origin ? bearer_token.c_str() : "");
 			client.set_proxy_basic_auth(proxy_username, proxy_password);
 		}
 
@@ -66,13 +70,27 @@ private:
 		}
 
 	public:
+		void SetRedirectContext(idx_t redirects_followed_p) {
+			redirects_followed = redirects_followed_p;
+			redirect_decision = HTTPRedirectDecision::DELIVER_RESPONSE;
+		}
+
 		bool HandleResponse(const duckdb_httplib_openssl::Response &response) {
+			redirect_decision = DecideHTTPRedirect(NumericCast<uint16_t>(response.status),
+			                                       !response.get_header_value("Location").empty(),
+			                                       client.config->follow_location, redirects_followed);
+			if (redirect_decision == HTTPRedirectDecision::FOLLOW) {
+				return true;
+			}
 			delivery_state = request.OnResponseHeaders(client.TransformResponse(response)) ? DeliveryState::BODY
 			                                                                               : DeliveryState::STOPPED;
 			return delivery_state != DeliveryState::STOPPED;
 		}
 
 		bool HandleContent(const char *data, size_t data_length) {
+			if (redirect_decision == HTTPRedirectDecision::FOLLOW) {
+				return true;
+			}
 			RecordFirstByte();
 			auto chunk_size = NumericCast<idx_t>(data_length);
 			total_bytes += chunk_size;
@@ -85,19 +103,36 @@ private:
 			return delivery_state != DeliveryState::STOPPED;
 		}
 
-		unique_ptr<HTTPResponse> Finish(duckdb_httplib_openssl::Result result) {
-			const auto os_errno = errno;
+		bool ShouldFollowRedirect(bool completed, duckdb_httplib_openssl::Error error) const {
+			return completed && error == duckdb_httplib_openssl::Error::Success &&
+			       redirect_decision == HTTPRedirectDecision::FOLLOW;
+		}
+
+		unique_ptr<HTTPResponse> Finish(const duckdb_httplib_openssl::Response &result, bool completed,
+		                                duckdb_httplib_openssl::Error error, int32_t os_errno) {
 			request.bytes_received = total_bytes;
-			if (result.error() != duckdb_httplib_openssl::Error::Success &&
-			    !(delivery_state == DeliveryState::STOPPED &&
-			      result.error() == duckdb_httplib_openssl::Error::Canceled)) {
-				return request.FinalizeResponse(client.ClassifyRequestError(result.error()),
-				                                HTTPFSUtil::DescribeRequestError(to_string(result.error()), os_errno));
+			const bool native_completion = completed && error == duckdb_httplib_openssl::Error::Success;
+			if (!native_completion &&
+			    !(delivery_state == DeliveryState::STOPPED && error == duckdb_httplib_openssl::Error::Canceled)) {
+				if (error == duckdb_httplib_openssl::Error::Success) {
+					error = duckdb_httplib_openssl::Error::Unknown;
+				}
+				return request.FinalizeResponse(client.ClassifyRequestError(error),
+				                                HTTPFSUtil::DescribeRequestError(to_string(error), os_errno));
 			}
+			// Some native completion paths do not invoke the early response handler.
+			if (native_completion && delivery_state == DeliveryState::AWAITING_HEADERS &&
+			    redirect_decision != HTTPRedirectDecision::FOLLOW) {
+				if (HandleResponse(result) && redirect_decision != HTTPRedirectDecision::FOLLOW &&
+				    !result.body.empty()) {
+					HandleContent(result.body.data(), result.body.size());
+				}
+			}
+			request.bytes_received = total_bytes;
 			auto response = request.FinalizeResponse();
 			// Normalized consumer cancellation is not a completed native response.
-			if (result.error() == duckdb_httplib_openssl::Error::Success) {
-				for (auto &entry : result->trailers) {
+			if (native_completion && redirect_decision != HTTPRedirectDecision::FOLLOW) {
+				for (auto &entry : result.trailers) {
 					response->headers.Append(entry.first, entry.second);
 				}
 			}
@@ -120,7 +155,9 @@ private:
 		BaseRequest &request;
 		const TimePoint request_monotonic_start;
 		idx_t total_bytes = 0;
+		idx_t redirects_followed = 0;
 		bool first_chunk = true;
+		HTTPRedirectDecision redirect_decision = HTTPRedirectDecision::DELIVER_RESPONSE;
 		DeliveryState delivery_state = DeliveryState::AWAITING_HEADERS;
 	};
 
@@ -142,10 +179,9 @@ public:
 		}
 		auto new_config = make_uniq<InitializedConfig>(http_params);
 		if (connection_changed) {
-			// The bundle is read through the database's file system only for a verified HTTPS base URL.
-			if (new_config->verify_server_certificate && HTTPFSUtil::IsSecureConnection(GetBaseUrl())) {
-				new_config->ca_bundle =
-				    http_params.http_util.Cast<HTTPFSUtil>().GetCertificateBundle(http_params.ca_cert_file);
+			if (new_config->verify_server_certificate) {
+				auto &http_util = http_params.http_util.Cast<HTTPFSUtil>();
+				new_config->ca_bundle = http_util.GetCertificateBundleForURL(http_params.ca_cert_file, GetBaseUrl());
 			}
 		} else {
 			new_config->ca_bundle = config->ca_bundle;
@@ -181,119 +217,136 @@ public:
 	}
 
 	unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
-		AddUserAgentIfAvailable(info.headers);
-		if (state) {
-			state->RecordRequest(RequestType::GET_REQUEST);
-		}
-		auto headers = TransformHeaders(info.headers);
-		ResponseTransferState transfer(*this, info);
-		auto result = client->Get(
-		    info.path.c_str(), headers,
-		    [&](const duckdb_httplib_openssl::Response &response) { return transfer.HandleResponse(response); },
-		    [&](const char *data, size_t data_length) { return transfer.HandleContent(data, data_length); });
-		return transfer.Finish(std::move(result));
+		duckdb_httplib_openssl::Request request;
+		request.method = "GET";
+		return ExecuteRequest(info, request);
 	}
+
 	unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
-		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, false);
+		duckdb_httplib_openssl::Request request;
+		request.method = "PUT";
+		request.body.assign(const_char_ptr_cast(info.buffer_in), info.buffer_in_len);
+		return ExecuteRequest(info, request, info.content_type);
 	}
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
-		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.headers);
-		if (state) {
-			state->RecordRequest(RequestType::HEAD_REQUEST);
-		}
-		auto headers = TransformHeaders(info.headers);
-		return TransformBufferedResult(client->Head(info.path, headers));
+		duckdb_httplib_openssl::Request request;
+		request.method = "HEAD";
+		return ExecuteRequest(info, request);
 	}
 
 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
-		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.headers);
-		if (state) {
-			state->RecordRequest(RequestType::DELETE_REQUEST);
-		}
-		auto headers = TransformHeaders(info.headers);
-		return TransformBufferedResult(client->Delete(info.path, headers));
+		duckdb_httplib_openssl::Request request;
+		request.method = "DELETE";
+		return ExecuteRequest(info, request);
 	}
 
 	unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
-		RejectUnsupportedResponseCallbacks(info);
-		if (state) {
-			state->RecordRequest(RequestType::OPTIONS_REQUEST);
-		}
-		auto headers = TransformHeaders(info.headers);
-		return TransformBufferedResult(client->Options(info.path, headers));
+		duckdb_httplib_openssl::Request request;
+		request.method = "OPTIONS";
+		return ExecuteRequest(info, request);
 	}
 
 	unique_ptr<HTTPResponse> Patch(PatchRequestInfo &info) override {
-		// PatchRequestInfo borrows its body: buffer_in must stay alive until this synchronous request returns.
-		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, true);
+		duckdb_httplib_openssl::Request request;
+		request.method = "PATCH";
+		request.body.assign(const_char_ptr_cast(info.buffer_in), info.buffer_in_len);
+		return ExecuteRequest(info, request, info.content_type);
 	}
 
 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
-		RejectUnsupportedResponseCallbacks(info);
-		AddUserAgentIfAvailable(info.headers);
-		if (state) {
-			state->RecordRequest(RequestType::POST_REQUEST);
-			state->RecordBytesSent(info.buffer_in_len);
-		}
-		// We use a custom Request method here, because there is no Post call with a contentreceiver in httplib
-		duckdb_httplib_openssl::Request req;
-		if (info.send_post_as_get_request) {
-			req.method = "GET";
-		} else {
-			req.method = "POST";
-		}
-		req.path = info.path;
-		req.headers = TransformHeaders(info.headers);
-		if (req.headers.find("Content-Type") == req.headers.end()) {
-			req.headers.emplace("Content-Type", "application/octet-stream");
-		}
-		string response_body;
-		req.content_receiver = [&](const char *data, size_t data_length, uint64_t /*offset*/,
-		                           uint64_t /*total_length*/) {
-			response_body.append(data, data_length);
-			return true;
-		};
-		// First assign body, this is the body that will be uploaded
-		req.body.assign(const_char_ptr_cast(info.buffer_in), info.buffer_in_len);
-		auto transformed_req = TransformResult(client->send(req));
-		transformed_req->body = std::move(response_body);
-		if (state) {
-			state->RecordBytesReceived(transformed_req->body.size());
-		}
-		return transformed_req;
+		duckdb_httplib_openssl::Request request;
+		request.method = info.send_post_as_get_request ? "GET" : "POST";
+		request.body.assign(const_char_ptr_cast(info.buffer_in), info.buffer_in_len);
+		return ExecuteRequest(info, request, "application/octet-stream");
 	}
 
 private:
-	static void RejectUnsupportedResponseCallbacks(const BaseRequest &info) {
-		if (info.response_headers_handler || info.response_content_handler) {
-			throw NotImplementedException("HTTPFS response callbacks are not supported for %s requests",
-			                              HTTPFSUtil::GetRequestMethod(info.type));
-		}
-	}
-
-	// PUT/PATCH retain their method and body on 301/302/307/308. A 303 becomes a bodyless GET,
-	// with content providers and selected body headers cleared. Caller-supplied Content-MD5,
-	// x-amz-content-sha256 and x-amz-checksum-* headers are retained. Cross-origin redirects drop
-	// Authorization, Proxy-Authorization and Cookie and do not inherit origin authentication settings.
-	unique_ptr<HTTPResponse> SendBodyRequest(BaseRequest &info, const_data_ptr_t buffer_in, idx_t buffer_in_len,
-	                                         const string &request_content_type, bool is_patch) {
-		RejectUnsupportedResponseCallbacks(info);
+	unique_ptr<HTTPResponse> ExecuteRequest(BaseRequest &info, duckdb_httplib_openssl::Request &original,
+	                                        const string &fallback_content_type = string()) {
+		info.bytes_received = 0;
 		AddUserAgentIfAvailable(info.headers);
+		original.headers = TransformHeaders(info.headers);
+		// Retain the native default agent for HEAD, DELETE, OPTIONS, PUT and PATCH.
+		if (info.type != RequestType::GET_REQUEST && info.type != RequestType::POST_REQUEST) {
+			duckdb_httplib_openssl::detail::add_default_user_agent_header(original);
+		}
+		const bool has_body = HTTPRedirectHasBody(info.type);
+		if (has_body && !fallback_content_type.empty() && !info.headers.HasHeader("Content-Type")) {
+			original.headers.emplace("Content-Type", fallback_content_type);
+		}
 		if (state) {
 			state->RecordRequest(info.type);
-			state->RecordBytesSent(buffer_in_len);
+			if (has_body) {
+				state->RecordBytesSent(original.body.size());
+			}
 		}
-		auto headers = TransformHeaders(info.headers);
-		auto body = const_char_ptr_cast(buffer_in);
-		auto body_size = NumericCast<size_t>(buffer_in_len);
-		// These overloads append Content-Type even when it is already in headers.
-		auto content_type = info.headers.HasHeader("Content-Type") ? string() : request_content_type;
-		auto result = is_patch ? client->Patch(info.path, headers, body, body_size, content_type)
-		                       : client->Put(info.path, headers, body, body_size, content_type);
-		return TransformBufferedResult(result);
+		URLHandle origin_url;
+		origin_url.SetBaseURL(GetBaseUrl());
+		// Initial requests use native encoding, redirects use CURLU's Location encoding instead.
+		const auto initial_target = duckdb_httplib_openssl::detail::encode_request_target(info.path, true);
+		origin_url.SetRequestURL(info.proto_host_port + initial_target, initial_target);
+		const auto original_client_url = origin_url.GetAuthorityURL();
+		URLHandle hop_url(origin_url);
+		ResponseTransferState transfer(*this, info);
+		bool as_get = false;
+		for (idx_t hop = 0;; hop++) {
+			const bool at_origin = origin_url.SameOrigin(hop_url);
+			const auto client_url = hop_url.GetAuthorityURL();
+			unique_ptr<duckdb_httplib_openssl::Client> hop_client;
+			optional_ptr<duckdb_httplib_openssl::Client> active_client = client.get();
+			// Other clients use the initialized settings, with bearer auth limited to the original origin.
+			if (client_url != original_client_url) {
+				hop_client = make_uniq<duckdb_httplib_openssl::Client>(client_url);
+				config->Apply(*hop_client, true, at_origin);
+				active_client = hop_client.get();
+			}
+			// Native send mutates Host, credentials and query parameters. Rebuild metadata for every hop.
+			duckdb_httplib_openssl::Request request;
+			request.method = as_get ? "GET" : original.method;
+			request.headers = original.headers;
+			if (!as_get) {
+				request.body = std::move(original.body);
+			}
+			request.path = hop_url.GetRequestTarget();
+			for (auto entry = request.headers.begin(); entry != request.headers.end();) {
+				if (!KeepHTTPRedirectHeader(entry->first, at_origin)) {
+					entry = request.headers.erase(entry);
+				} else {
+					++entry;
+				}
+			}
+			// Consume intermediate responses without delivering their headers, bodies or trailers to the caller.
+			transfer.SetRedirectContext(hop);
+			request.response_handler = [&](const duckdb_httplib_openssl::Response &response) {
+				return transfer.HandleResponse(response);
+			};
+			request.content_receiver = [&](const char *data, size_t size, uint64_t, uint64_t) {
+				return transfer.HandleContent(data, size);
+			};
+			duckdb_httplib_openssl::Response response;
+			auto error = duckdb_httplib_openssl::Error::Success;
+			errno = 0;
+			const auto completed = active_client->send(request, response, error);
+			const auto os_errno = errno;
+			// Do not follow a redirect after consumer STOP or an incomplete transfer.
+			if (!transfer.ShouldFollowRedirect(completed, error)) {
+				return transfer.Finish(response, completed, error, os_errno);
+			}
+			// Resolve relative locations against the current hop, not the original request URL.
+			const auto effective_url = hop_url.GetPart(CURLUPART_URL);
+			const auto result =
+			    hop_url.ResolveRedirectURL(effective_url.c_str(), response.get_header_value("Location").c_str());
+			if (result != CURLUE_OK) {
+				return info.FinalizeResponse(HTTPRequestErrorType::UNKNOWN, curl_url_strerror(result));
+			}
+			// Once converted to GET, later hops must not restore the original method or body.
+			as_get = as_get || HTTPRedirectSwitchesToGet(info.type, NumericCast<uint16_t>(response.status));
+			if (!as_get) {
+				// Native send leaves the buffered payload unchanged, retain it only for the next body hop.
+				original.body = std::move(request.body);
+			}
+		}
 	}
 
 	static duckdb_httplib_openssl::Headers TransformHeaders(const HTTPHeaders &header_map) {
@@ -301,15 +354,12 @@ private:
 		for (auto &entry : header_map) {
 			headers.emplace(entry.first, HTTPFSHeaderValue::IsEmpty(entry.second) ? string() : entry.second);
 		}
-		// every request is sent right after its headers: a failed one then reads only its own errno
-		errno = 0;
 		return headers;
 	}
 
 	static unique_ptr<HTTPResponse> TransformResponse(const duckdb_httplib_openssl::Response &response) {
 		auto status_code = HTTPUtil::ToStatusCode(response.status);
 		auto result = make_uniq<HTTPResponse>(status_code);
-		result->body = response.body;
 		result->message = response.reason;
 		for (auto &entry : response.headers) {
 			result->headers.Append(entry.first, entry.second);
@@ -337,30 +387,6 @@ private:
 			// Read also covers malformed responses and client-side limits.
 			return HTTPRequestErrorType::UNKNOWN;
 		}
-	}
-
-	static unique_ptr<HTTPResponse> TransformResult(const duckdb_httplib_openssl::Result &res,
-	                                                unique_ptr<HTTPResponse> response = nullptr) {
-		const auto os_errno = errno;
-		if (res.error() == duckdb_httplib_openssl::Error::Success) {
-			D_ASSERT(!response);
-			return TransformResponse(res.value());
-		} else {
-			if (!response) {
-				response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
-			}
-			response->request_error_type = ClassifyRequestError(res.error());
-			response->message = HTTPFSUtil::DescribeRequestError(to_string(res.error()), os_errno);
-			return response;
-		}
-	}
-
-	unique_ptr<HTTPResponse> TransformBufferedResult(const duckdb_httplib_openssl::Result &res) {
-		auto response = TransformResult(res);
-		if (state) {
-			state->RecordBytesReceived(response->body.size());
-		}
-		return response;
 	}
 
 private:

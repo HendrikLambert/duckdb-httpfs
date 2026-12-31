@@ -253,16 +253,7 @@ private:
 				return;
 			}
 			auto &http_util = params.http_util.Cast<HTTPFSUtil>();
-			if (HTTPFSUtil::IsSecureConnection(client.GetBaseUrl())) {
-				client.ca_cert_bundle = http_util.GetCertificateBundle(params.ca_cert_file);
-				return;
-			}
-			// an http request can be redirected to https, which needs the bundle - but a plain http request does not
-			try {
-				client.ca_cert_bundle = http_util.GetCertificateBundle(params.ca_cert_file);
-			} catch (std::exception &) {
-				client.ca_cert_bundle.reset();
-			}
+			client.ca_cert_bundle = http_util.GetCertificateBundleForURL(params.ca_cert_file, client.GetBaseUrl());
 		}
 
 		static void ConfigureCredentials(HTTPFSCurlClient &client, const HTTPFSParams &params) {
@@ -376,14 +367,14 @@ private:
 			                          (result == CURLE_WRITE_ERROR && redirect_state == RedirectState::STOPPED_EARLY));
 		}
 
-		bool ResolveRedirectURL(CURLURLHandle &url, CURLcode &result) {
+		bool ResolveRedirectURL(URLHandle &url, CURLcode &result) {
 			if (redirect_state != RedirectState::STOPPED_EARLY) {
 				char *redirect_url = nullptr;
 				if (curl_easy_getinfo(*client.curl, CURLINFO_REDIRECT_URL, &redirect_url) != CURLE_OK ||
 				    !redirect_url) {
 					return false;
 				}
-				result = MapRedirectURLResult(ParseCurlRedirectURL(url, redirect_url));
+				result = MapRedirectURLResult(url.ParseRedirectURL(redirect_url));
 				return result == CURLE_OK;
 			}
 
@@ -399,7 +390,7 @@ private:
 				return false;
 			}
 			// Keep lookup failures as transfer errors, never turn an aborted 3xx into terminal success.
-			result = MapRedirectURLResult(ResolveCurlRedirectURL(url, effective_url, location.c_str()));
+			result = MapRedirectURLResult(url.ResolveRedirectURL(effective_url, location.c_str()));
 			return result == CURLE_OK;
 		}
 
@@ -650,7 +641,7 @@ private:
 
 public:
 	HTTPFSCurlClient(HTTPFSParams &http_params, const string &proto_host_port) : HTTPClient(proto_host_port) {
-		SetCurlBaseURL(curl_base_url, proto_host_port);
+		curl_base_url.SetBaseURL(proto_host_port);
 		Initialize(http_params);
 	}
 	~HTTPFSCurlClient() override {
@@ -691,8 +682,8 @@ public:
 		auto curl_headers = TransformHeadersCurl(info.headers);
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 			curl->SetOption(CURLOPT_NOBODY, 0L);
 			curl->SetOption(CURLOPT_HTTPGET, 1L);
@@ -718,8 +709,8 @@ public:
 		// transform parameters
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 			// Perform HEAD request instead of GET
 			curl->SetOption(CURLOPT_NOBODY, 1L);
@@ -745,8 +736,8 @@ public:
 		// transform parameters
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -770,8 +761,8 @@ public:
 		auto curl_headers = TransformHeadersCurl(info.headers);
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -805,8 +796,8 @@ public:
 		// transform parameters
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -905,8 +896,8 @@ private:
 		}
 
 		{
-			CURLURLHandle url(curl_base_url);
-			SetCurlRequestURL(url, info.url, info.path);
+			URLHandle url(curl_base_url);
+			url.SetRequestURL(info.url, info.path);
 			RequestOptionsGuard request_options(*this);
 
 			curl->SetOption(CURLOPT_URL, nullptr);
@@ -923,9 +914,9 @@ private:
 
 	// Follow redirects here so every method uses the same status, header and origin policy.
 	// Curl still owns authentication resends and 417 handling within each transfer.
-	unique_ptr<HTTPResponse> ExecuteRequest(BaseRequest &info, CURLURLHandle &origin_url,
+	unique_ptr<HTTPResponse> ExecuteRequest(BaseRequest &info, URLHandle &origin_url,
 	                                        const string &fallback_content_type = string()) {
-		unique_ptr<CURLURLHandle> hop_url;
+		unique_ptr<URLHandle> hop_url;
 		CURLRequestHeaders hop_headers;
 		// Detach callbacks before cleanup can discard the handle, then release borrowed hop data.
 		RequestOptionsGuard request_options(*this);
@@ -943,11 +934,11 @@ private:
 			}
 			const auto response_code = curl->GetResponseCode();
 			const bool switch_to_get = HTTPRedirectSwitchesToGet(request_type, response_code);
-			auto next_url = make_uniq<CURLURLHandle>();
+			auto next_url = make_uniq<URLHandle>();
 			if (!transfer.ResolveRedirectURL(*next_url, res)) {
 				break;
 			}
-			const bool next_at_origin = SameCurlOrigin(origin_url, *next_url);
+			const bool next_at_origin = origin_url.SameOrigin(*next_url);
 			const bool next_as_get = as_get || switch_to_get;
 			if (next_at_origin != at_origin) {
 				// Configured bearer auth has the same origin scope as a custom Authorization header.
@@ -1085,7 +1076,7 @@ private:
 private:
 	unique_ptr<CURLHandle> curl;
 	optional_ptr<HTTPState> state;
-	CURLURLHandle curl_base_url;
+	URLHandle curl_base_url;
 	//! Reuse domain used to configure the current connection.
 	optional_idx transport_reuse_domain;
 	//! Kept alive for as long as the handle refers to it

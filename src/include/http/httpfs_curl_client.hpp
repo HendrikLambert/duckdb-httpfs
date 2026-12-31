@@ -4,7 +4,7 @@
 #include <curl/curl.h>
 #include <utility>
 
-#include "http/curl_url.hpp"
+#include "http/url_handle.hpp"
 #include "http/httpfs_client.hpp"
 
 namespace duckdb {
